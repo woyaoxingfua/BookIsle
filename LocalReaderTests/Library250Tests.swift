@@ -1,0 +1,329 @@
+import XCTest
+import CryptoKit
+@testable import LocalReader
+
+@MainActor
+final class Library250Tests: XCTestCase {
+    private func makeEnv() throws -> AppEnvironment {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("LR250-\(UUID().uuidString)")
+        let paths = LibraryPaths(root: root)
+        try paths.prepare()
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return try AppEnvironment(paths: paths, privateVaultStore: PrivateVaultStore(paths: paths, key: SymmetricKey(size: .bits256)))
+    }
+
+    private func add(_ env: AppEnvironment, _ title: String, _ text: String) async throws -> Book {
+        let url = env.paths.root.appendingPathComponent(title + ".txt")
+        try Data(text.utf8).write(to: url)
+        env.handleIncomingURL(url)
+        for _ in 0..<500 where env.isImporting { try await Task.sleep(for: .milliseconds(20)) }
+        return try XCTUnwrap(env.books.first { $0.title == title })
+    }
+
+    let body = "第一章 春日\n" + String(repeating: "夜雨初歇，桥下有鱼。🍃\n", count: 14)
+
+    func testShareUpdateAndRestoreWithAnnotations() async throws {
+        let env = try makeEnv()
+        let old = try await add(env, "长夜", body)
+        let newer = try await add(env, "长夜【更新】", body + "第二章 风\n新的章节。")
+        let start = (body as NSString).range(of: "夜雨").location
+        let fraction = Double(start) / Double(body.utf16.count)
+        let locator = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: start, progression: fraction, absoluteUTF16: start))
+        env.queueTXTProgress(bookId: old.id, locator: locator, value: fraction)
+        env.flushTXTProgress()
+        try env.database.addBookmark(Bookmark(bookId: old.id, locator: locator, title: "旧页"))
+        try env.database.addHighlight(Highlight(bookId: old.id, locator: locator, quote: "夜雨", note: "摘录",
+                                               txtRangeStart: start, txtRangeEnd: start + 2))
+        try env.editLibrary { db in
+            try db.setTags(["春天"], forBookId: old.id)
+            try db.saveImportNotes([old.id: "小陈推荐"])
+        }
+        let scan = try await env.scanForMerges()
+        let pair = try XCTUnwrap(scan.pairs.first { $0.kind == .update })
+        try await env.performMerge(.pair(pair))
+        XCTAssertEqual(env.books.map(\.id), [newer.id])
+        XCTAssertEqual(env.books.first?.importNote, "小陈推荐")
+        XCTAssertEqual(env.tags(for: newer.id), ["春天"])
+        XCTAssertEqual(env.highlights(for: newer.id).first?.note, "摘录")
+        XCTAssertEqual(env.bookmarks(for: newer.id).first?.title, "旧页")
+        XCTAssertEqual(env.mergedOriginals.map(\.id), [old.id])
+        XCTAssertEqual(try env.database.searchBooks(query: "长夜").count, 1)
+        let saved = try env.database.loadProgress(bookId: newer.id)
+        guard case let .txt(txt)? = saved?.locator else { return XCTFail("进度缺失") }
+        XCTAssertEqual(txt.currentAbsoluteUTF16, start)
+        XCTAssertLessThan(txt.progression, fraction)
+        try env.editLibrary { try $0.unarchive(old.id) }
+        XCTAssertEqual(env.books.count, 2)
+        XCTAssertEqual(env.highlights(for: old.id).count, 1)
+    }
+
+    func testDuplicateDifferentEncodingAndStalePreview() async throws {
+        let env = try makeEnv()
+        _ = try await add(env, "副本甲", body)
+        _ = try await add(env, "副本乙", "\u{FEFF}" + body.replacingOccurrences(of: "\n", with: "\r\n"))
+        let scan = try await env.scanForMerges()
+        let pair = try XCTUnwrap(scan.pairs.first { $0.kind == .duplicate })
+        try env.database.updateBookMetadata(id: pair.source.id, title: "已改名", author: "")
+        do { try await env.performMerge(.pair(pair)); XCTFail("应拒绝失效预览") } catch {}
+        XCTAssertTrue(try env.database.archivedIDs().isEmpty)
+        env.reloadBooks()
+        let refresh = try await env.scanForMerges()
+        try await env.performMerge(.pair(XCTUnwrap(refresh.pairs.first)))
+        XCTAssertEqual(env.books.count, 1)
+    }
+
+    func testNoticeAndTitleReviewInVault() async throws {
+        let key = "askImportNote"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        UserDefaults.standard.set(true, forKey: key)
+        let env = try makeEnv()
+        try env.enterPrivateVault()
+        let old = try await add(env, "《长夜》【悬疑】【完结】", body)
+        _ = try await add(env, old.title, body)
+        XCTAssertEqual(env.noteQueue, [old.id])
+        let change = try XCTUnwrap(TitleSuggestion.parse(old))
+        XCTAssertEqual(change.title, "长夜")
+        XCTAssertEqual(change.suffixes, ["悬疑", "完结"])
+        try env.editLibrary { db in
+            try db.setTags(["原有"], forBookId: old.id)
+            try db.applyTitles([change], addTags: true)
+            try db.saveImportNotes([old.id: "朋友推荐"])
+        }
+        env.lockPrivateVault()
+        XCTAssertTrue(env.noteQueue.isEmpty)
+        XCTAssertTrue(env.books.isEmpty)
+        try env.enterPrivateVault()
+        let book = try XCTUnwrap(env.books.first)
+        XCTAssertEqual(book.importNote, "朋友推荐")
+        XCTAssertEqual(book.title, "长夜")
+        XCTAssertEqual(Set(env.tags(for: old.id)), ["原有", "悬疑", "完结"])
+        XCTAssertNil(TitleSuggestion.parse(book))
+        let moved = await env.moveBookOutOfPrivate(bookId: book.id)
+        XCTAssertTrue(moved)
+        env.lockPrivateVault()
+        XCTAssertEqual(env.books.first?.importNote, "朋友推荐")
+        XCTAssertEqual(Set(env.tags(for: old.id)), ["原有", "悬疑", "完结"])
+    }
+
+    func testOrderedTXTJoinAndNoImplicitDeletion() async throws {
+        let env = try makeEnv()
+        let a = try await add(env, "第一卷", body)
+        let b = try await add(env, "第二卷", "第二章 湖\n风吹荷叶。")
+        try await env.performMerge(.join([b, a], "合订本"))
+        XCTAssertEqual(env.books.count, 3)
+        let joined = try XCTUnwrap(env.books.first { $0.title == "合订本" })
+        XCTAssertEqual(try TXTParser.normalizedText(contentsOf: env.readerFileURL(for: joined)), "第二章 湖\n风吹荷叶。\n\n" + body)
+        XCTAssertFalse(MergeScan.extends(body, body + " \n"))
+        XCTAssertFalse(MergeScan.extends(body, "其他" + body))
+        do { try await env.performMerge(.join([a, a], "重复")); XCTFail("不能重复拼接同一卷") } catch {}
+        XCTAssertEqual(env.books.count, 3)
+    }
+
+    func testPossibleDuplicateNeverCopiesLocationsOrResurfacesWhenMovingTarget() async throws {
+        let env = try makeEnv()
+        let first = try await add(env, "版本", body)
+        let second = try await add(env, "《版本》", "前言不同。" + body)
+        let locator = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 0, progression: 0, absoluteUTF16: 0))
+        try env.database.addBookmark(Bookmark(bookId: second.id, locator: locator, title: "不要迁移"))
+        let scan = try await env.scanForMerges()
+        let possible = try XCTUnwrap(scan.pairs.first { $0.kind == .possible })
+        XCTAssertEqual(possible.source.id, second.id)
+        try await env.performMerge(.pair(possible))
+        XCTAssertTrue(env.bookmarks(for: first.id).isEmpty)
+        XCTAssertEqual(try env.database.totalAnnotationCount(), 0)
+        let moved = await env.moveBookToPrivate(bookId: first.id)
+        XCTAssertTrue(moved)
+        XCTAssertTrue(env.books.isEmpty)
+        XCTAssertEqual(env.mergedOriginals.map(\.id), [second.id])
+    }
+
+    func testLockThresholdAndClockRollback() {
+        let t = Date()
+        XCTAssertTrue(VaultAutoLockPolicy.shouldLock(backgroundedAt: t, now: t, timeout: 0))
+        XCTAssertFalse(VaultAutoLockPolicy.shouldLock(backgroundedAt: t, now: t + 29, timeout: 30))
+        XCTAssertTrue(VaultAutoLockPolicy.shouldLock(backgroundedAt: t, now: t + 30, timeout: 30))
+        XCTAssertTrue(VaultAutoLockPolicy.shouldLock(backgroundedAt: t, now: t - 1, timeout: 30))
+    }
+
+    func testTapCurlDrawsIntermediateFramesInBothDirections() async throws {
+        let env = try makeEnv()
+        let book = try await add(env, "卷页", String(repeating: body, count: 15))
+        var prefs = ReaderPreferences()
+        prefs.pageTurnMode = .pageCurl
+        let center = ReaderCommandCenter()
+        let vc = try TXTReaderViewController(fileURL: env.readerFileURL(for: book), chapters: [],
+            initialLocator: nil, preferences: prefs, center: center,
+            onProgress: { _, _, _, _ in }, onSelection: { _ in }, onToggleChrome: {})
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        vc.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(150))
+        let original = vc.debugVisibleOriginalOffset
+        for delta in [1, -1] {
+            XCTAssertTrue(center.stepPage(by: delta))
+            let view = try XCTUnwrap(vc.debugPageContainerView.subviews.compactMap { $0 as? TXTPageCurlTransitionView }.first)
+            var frames = Set<CGFloat>()
+            for _ in 0..<100 {
+                try await Task.sleep(for: .milliseconds(10))
+                if view.superview == nil { break }
+                if view.progress > 0 && view.progress < 1 { frames.insert(view.progress) }
+            }
+            XCTAssertGreaterThan(frames.count, 1)
+            XCTAssertNil(view.superview)
+        }
+        XCTAssertEqual(original, vc.debugVisibleOriginalOffset)
+    }
+}
+
+extension Library250Tests {
+    private func edition(_ n: Int) -> String { "《云山纪》整理01_\(n)章连载_作品作者：青石" }
+    private func novel(_ n: Int) -> String {
+        (1...n).map { "第\($0)章 雨\n" + String(repeating: "青山夜雨，流水入江。\n", count: 32) }.joined()
+    }
+
+    func testSerial17Shelf() async throws {
+        let env = try makeEnv()
+        let old = try await add(env, edition(17), "          " + edition(17) + "\n" + novel(17))
+        let new = try await add(env, edition(18), "          " + edition(18) + "\n" + novel(18))
+        for i in 1...15 { _ = try await add(env, "散文\(i)", String(repeating: "游记\(i)篇", count: 8 + i)) }
+        XCTAssertEqual(env.books.count, 17)
+        let result = try await env.scanForMerges()
+        print("LR32 PROBE shelf=\(env.books.count) matches=\(result.pairs.count) skipped=\(result.skipped)")
+        let pair = try XCTUnwrap(result.pairs.first { $0.source.id == old.id && $0.target.id == new.id && $0.kind == .update })
+        try await env.performMerge(.pair(pair))
+        XCTAssertEqual(env.mergedOriginals.map(\.id), [old.id])
+    }
+
+    func testElevenMoves() async throws {
+        let env = try makeEnv()
+        var ids = [String]()
+        let core = novel(32)
+        for i in 1...12 {
+            let b = try await add(env, "游记\(i)", "卷\(i)\n" + String(repeating: core, count: 5))
+            if i <= 11 { ids.append(b.id) }
+        }
+        let normal = env.database
+        let indexed = try normal.searchSegmentCount()
+        try env.enterPrivateVault()
+        let start = Date()
+        let ok = await env.batchMoveBooksToPrivate(ids: ids)
+        print("LR32 PROBE eleven seconds=\(Date().timeIntervalSince(start)) bytesEach=\(core.utf8.count*5) indexed=\(indexed) fts=\(normal.ftsEnabled)")
+        XCTAssertTrue(ok)
+        XCTAssertEqual(try normal.bookCount(), 1)
+        XCTAssertEqual(Set(env.books.map(\.id)), Set(ids))
+        env.lockPrivateVault()
+        try env.enterPrivateVault()
+        XCTAssertEqual(Set(env.books.map(\.id)), Set(ids))
+        XCTAssertEqual(try normal.searchSegmentCount() + env.database.searchSegmentCount(), indexed)
+    }
+}
+
+extension Library250Tests {
+    func testHeaderShiftPreservesNotesInBothPaths() async throws {
+        for scan in [false, true] {
+            let env = try makeEnv()
+            let old = edition(9) + "\n" + novel(9)
+            let new = edition(10) + "\n" + novel(10)
+            let book = try await add(env, edition(9), old)
+            let start = (old as NSString).range(of: "流水").location
+            let fraction = Double(start) / Double(old.utf16.count)
+            let locator = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 0,
+                                                       progression: fraction, absoluteUTF16: start))
+            env.saveProgress(bookId: book.id, locator: locator, progression: fraction)
+            try env.database.addBookmark(Bookmark(bookId: book.id, locator: locator, title: "旧页"))
+            try env.database.addHighlight(Highlight(bookId: book.id, locator: locator, quote: "流水",
+                                                    txtRangeStart: start, txtRangeEnd: start + 2))
+            let target: Book
+            if scan {
+                target = try await add(env, edition(10), new)
+                let results = try await env.scanForMerges()
+                let pair = try XCTUnwrap(results.pairs.first)
+                XCTAssertTrue(pair.headerChanged)
+                try await env.performMerge(.pair(pair))
+            } else {
+                let url = env.paths.root.appendingPathComponent(edition(10) + ".txt")
+                try Data(new.utf8).write(to: url)
+                let choice = try await env.reviewTXT(book, incomingURL: url)
+                XCTAssertEqual(choice.preview?.comparison.appendStart, old.utf16.count + 1)
+                target = try await env.commitTXT(choice)
+            }
+            let mark = try XCTUnwrap(env.highlights(for: target.id).first)
+            XCTAssertEqual(mark.txtRangeStart, start + 1)
+            XCTAssertEqual(mark.txtRangeEnd, start + 3)
+            guard case let .txt(saved)? = try env.database.loadProgress(bookId: target.id)?.locator,
+                  case let .txt(bookmark)? = env.bookmarks(for: target.id).first?.locator else { return XCTFail() }
+            XCTAssertEqual(saved.currentAbsoluteUTF16, start + 1)
+            XCTAssertEqual(bookmark.currentAbsoluteUTF16, start + 1)
+            XCTAssertEqual(try env.database.book(id: target.id)?.txtAppendStartUTF16, old.utf16.count + 1)
+        }
+    }
+
+    func testEditedSerialIsHintOnly() async throws {
+        let env = try makeEnv()
+        let a = try await add(env, edition(17), edition(17) + "\n" + novel(17))
+        let incoming = edition(18) + "\n" + novel(18).replacingOccurrences(of: "流水", with: "溪水")
+        let url = env.paths.root.appendingPathComponent("外部.txt")
+        try Data(incoming.utf8).write(to: url)
+        let choice = try await env.reviewTXT(a, incomingURL: url)
+        XCTAssertNil(choice.preview)
+        XCTAssertTrue(choice.comparison.changedLine?.contains("18章") == true)
+        _ = try await add(env, edition(18), incoming)
+        let scan = try await env.scanForMerges()
+        XCTAssertEqual(scan.pairs.map(\.kind), [.possible])
+        XCTAssertEqual(DuplicateBookDetector.displayTitle(edition(18)), "云山纪")
+    }
+
+    func testMoveSnapshotFailureKeepsOrdinaryBooks() async throws {
+        let env = try makeEnv()
+        let a = try await add(env, "春", body)
+        let b = try await add(env, "秋", body + "秋雨")
+        let normal = env.database
+        try env.enterPrivateVault()
+        let url = env.paths.privateDatabaseURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.moveItem(at: url, to: env.paths.root.appendingPathComponent("initial.enc"))
+        }
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        try Data([0]).write(to: url.appendingPathComponent("block"))
+        let moved = await env.batchMoveBooksToPrivate(ids: [a.id, b.id])
+        XCTAssertFalse(moved)
+        XCTAssertTrue(env.books.isEmpty)
+        XCTAssertEqual(try normal.bookCount(), 2)
+        for book in [a,b] {
+            XCTAssertEqual(try BookImporter.sha256Hex(of: env.paths.fileURL(named: book.fileName)), book.fileHash)
+        }
+        XCTAssertNil(env.vaultMoveStep)
+    }
+}
+
+extension Library250Tests {
+    func testRejectChapterTextCounterAndIgnoreChangedBannerForDiscovery() async throws {
+        let line = "第一章 春天\n作者更新至第17章\n"
+        XCTAssertNil(SerialHeader.alignment(line + novel(2), line.replacingOccurrences(of: "17", with: "18") + novel(3)))
+        let env = try makeEnv()
+        _ = try await add(env, "甲集", "短序\n" + novel(9))
+        _ = try await add(env, "乙集", "长前言与改动\n" + novel(10))
+        let scan = try await env.scanForMerges()
+        XCTAssertEqual(scan.pairs.map(\.kind), [.possible])
+    }
+
+    func testMovePartialFailureKeepsMissingSourceRowAndOtherBooksReadable() async throws {
+        let env = try makeEnv()
+        let a = try await add(env, "春", body)
+        let b = try await add(env, "秋", body + "秋雨")
+        let normal = env.database
+        try FileManager.default.removeItem(at: env.paths.fileURL(named: b.fileName))
+        try env.enterPrivateVault()
+        let moved = await env.batchMoveBooksToPrivate(ids: [a.id, b.id])
+        XCTAssertFalse(moved)
+        XCTAssertEqual(try normal.fetchBooks().map(\.id), [b.id])
+        XCTAssertEqual(env.books.map(\.id), [a.id])
+        env.lockPrivateVault()
+        try env.enterPrivateVault()
+        let retained = try XCTUnwrap(env.books.first)
+        XCTAssertEqual(try BookImporter.sha256Hex(of: env.readerFileURL(for: retained)), a.fileHash)
+    }
+}

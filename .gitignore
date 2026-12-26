@@ -1,0 +1,42 @@
+# Local builds and Xcode state
+/DerivedData/
+/build/
+/outputs/
+/output/
+/xcodegen
+/sync.tar.gz
+.build/
+.swiftpm/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+*.xcarchive/
+*.dSYM/
+*.ipa
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+
+# Signing files, local configuration and exports
+.env
+.env.*
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+*.keychain-db
+*.lrbackup
+*.lrbook
+*.lrvault
+/LocalReader-*.zip
+/*.sqlite*
+/*.db
+
+# Working notes and scratch files
+/HANDOFF.md
+/NEXT_SESSION.md
+/docs/next/
+/docs/local/
+/local/
+/BookIsle-*.zip
