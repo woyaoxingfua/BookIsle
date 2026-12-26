@@ -275,6 +275,10 @@ struct RootView: View {
             handlePrivateVaultDidBecomeActive()
         }
         .onChange(of: env.isPrivateMode) { _, isPrivate in
+            if isPrivate && env.pendingVaultRestoreURL != nil {
+                selectedTab = .settings
+                return
+            }
             selectedTab = .library
             if !isPrivate {
                 readerRoute = nil

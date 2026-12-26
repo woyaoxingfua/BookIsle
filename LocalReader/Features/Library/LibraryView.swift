@@ -566,6 +566,11 @@ struct LibraryView: View {
         } message: {
             Text("原始文件、阅读进度、书签和划线笔记都会从本机移除，无法撤销。")
         }
+        .onChange(of: env.allTags) { _, tags in
+            if let current = selectedTag, !tags.contains(current) {
+                selectedTag = nil
+            }
+        }
         .onDisappear {
             passphraseTask?.cancel()
         }
@@ -594,10 +599,15 @@ struct LibraryView: View {
         ContentUnavailableView {
             Label("没有符合条件的书籍", systemImage: selectedFilter.systemImage)
         } description: {
-            Text("当前筛选为“\(selectedFilter.title)”，可以切换筛选条件查看其他书籍。")
+            if let selectedTag {
+                Text("当前筛选为“\(selectedFilter.title)” · 标签“#\(selectedTag)”，可以切换或清除筛选条件。")
+            } else {
+                Text("当前筛选为“\(selectedFilter.title)”，可以切换筛选条件查看其他书籍。")
+            }
         } actions: {
             Button("查看全部") {
                 filterOptionRaw = LibraryFilterOption.all.rawValue
+                selectedTag = nil
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("library-filter-reset")
@@ -666,6 +676,7 @@ struct LibraryView: View {
                     }
                 }
             }
+            .frame(width: width + 36, alignment: .leading)
             .padding(.top, 10)
             .padding(.bottom, isSelecting ? 170 : 44)
         }
@@ -680,13 +691,13 @@ struct LibraryView: View {
     }
 
     private func continueReadingCard(for book: Book) -> some View {
-        let coverURL = book.coverRecipe?.source == .generated ? nil : env.coverURL(for: book)
+        let coverURL = book.coverRecipe?.source == .generated ? nil : (env.isPrivateMode ? nil : env.coverURL(for: book))
         let pct = Int((min(max(book.progression, 0), 1) * 100).rounded())
         return Button {
             onOpen(book, nil)
         } label: {
             HStack(spacing: 14) {
-                BookCoverImage(book: book, url: coverURL)
+                BookCoverImage(book: book, url: coverURL, cache: env.shelfCovers)
                     .frame(width: 48, height: 72)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .shadow(color: .black.opacity(0.14), radius: 4, y: 2)
@@ -776,7 +787,8 @@ struct LibraryView: View {
         let mode = prefs.mode
         let count = style.columnCount(mode: mode, usableWidth: width, type: typeSize)
         let gap = style.gap(mode)
-        let item = GridItem(.flexible(minimum: 0), spacing: gap, alignment: .top)
+        let cellWidth = max(0, (width - gap * CGFloat(count - 1)) / CGFloat(count))
+        let item = GridItem(.fixed(cellWidth), spacing: gap, alignment: .top)
         let rowSpacing: CGFloat = mode == .grid ? (style.compact ? 14 : 24) : (mode == .wall ? gap : 0)
         return LazyVGrid(
             columns: Array(repeating: item, count: count),
@@ -786,7 +798,8 @@ struct LibraryView: View {
             ForEach(books) { book in
                 BookCardView(
                     book: book,
-                    coverURL: mode == .minimal || book.coverRecipe?.source == .generated ? nil : env.coverURL(for: book),
+                    coverURL: mode == .minimal || book.coverRecipe?.source == .generated ? nil : (env.isPrivateMode ? nil : env.coverURL(for: book)),
+                    coverCache: env.shelfCovers,
                     onOpen: { onOpen(book, nil) },
                     onInfo: { detailBook = book },
                     onDelete: { pendingDelete = book },
@@ -795,12 +808,14 @@ struct LibraryView: View {
                     onToggleSelection: { toggleSelection(book) },
                     appearance: prefs,
                     onEditCover: { coverEdit = CoverSelection(books: [book]) },
+                    onExport: env.isPrivateMode ? nil : { exportBooks = CoverSelection(books: [book]) },
                     onTogglePin: { _ = env.setBookPinned(bookId: book.id, pinned: !book.isPinned) }
                 )
                 .id(book.id)
             }
         }
         .scrollTargetLayout()
+        .frame(width: width, alignment: .leading)
         .padding(.horizontal, 18)
         .padding(.top, 4)
     }
@@ -1096,6 +1111,7 @@ struct LibraryView: View {
 struct BookCardView: View {
     let book: Book
     let coverURL: URL?
+    var coverCache: ShelfCoverCache? = nil
     let onOpen: () -> Void
     let onInfo: () -> Void
     let onDelete: () -> Void
@@ -1105,6 +1121,7 @@ struct BookCardView: View {
 
     var appearance = ShelfAppearance()
     var onEditCover: (() -> Void)?
+    var onExport: (() -> Void)? = nil
     var onTogglePin: (() -> Void)? = nil
     private var mode: ShelfMode { appearance.mode }
     private var style: ShelfStyle { appearance.style }
@@ -1173,6 +1190,9 @@ struct BookCardView: View {
             }
         }
         Button(action: onInfo) { Label("书籍信息", systemImage: "info.circle") }
+        if let onExport {
+            Button(action: onExport) { Label("导出本书与阅读数据", systemImage: "square.and.arrow.up") }
+        }
         if let onEditCover {
             Button(action: onEditCover) { Label("更换封面", systemImage: "photo") }
         }
@@ -1214,7 +1234,7 @@ struct BookCardView: View {
         Color.clear
             .aspectRatio(2.0 / 3.0, contentMode: .fit)
             .overlay {
-                BookCoverImage(book: book, url: coverURL)
+                BookCoverImage(book: book, url: coverURL, cache: coverCache)
             }
             .overlay(alignment: .leading) {
                 if style.spine {
@@ -1356,8 +1376,12 @@ struct BookDetailView: View {
                 refreshAnnotations()
             }
             .sheet(item: $sharePayload) { payload in
-                ShareSheet(activityItems: [payload.url])
-                    .presentationDetents([.medium, .large])
+                ShareSheet(activityItems: [payload.url], onComplete: {
+                    if payload.url.standardizedFileURL.pathComponents.contains("LocalReaderExports") {
+                        try? FileManager.default.removeItem(at: payload.url)
+                    }
+                })
+                .presentationDetents([.medium, .large])
             }
             .sheet(isPresented: $exportSingle) {
                 if let book = currentBook, !env.isPrivateMode { BookTransferExportView(books: [book]) }
@@ -1786,62 +1810,109 @@ private struct BookTagEditorSheet: View {
     }
 }
 
+@MainActor
+final class ShelfCoverCache {
+    struct Key: Hashable {
+        let path: String?
+        let url: URL?
+        let recipe: LibraryCoverRecipe?
+        let title: String
+        let author: String
+        let night: Bool
+        let scope: UUID?
+    }
+
+    let id = UUID()
+    private var store: PrivateVaultStore?
+    private var images: [Key: UIImage] = [:]
+    private var order: [Key] = []
+    private var valid = true
+
+    init(store: PrivateVaultStore? = nil) { self.store = store }
+
+    func invalidate() {
+        valid = false
+        store = nil
+        images.removeAll()
+        order.removeAll()
+    }
+
+    func load(_ key: Key, book: Book) async -> UIImage? {
+        guard valid, !Task.isCancelled, key.scope == id else { return nil }
+        if let cached = images[key] {
+            order.removeAll { $0 == key }
+            order.append(key)
+            return cached
+        }
+        let image: UIImage?
+        if let recipe = key.recipe, recipe.source == .generated {
+            image = await LibraryCoverRenderer.shared.preview(
+                LibraryCoverDraft(book: book, recipe: recipe), compact: true, night: key.night)
+        } else if let store, let path = key.path {
+            image = await LibraryCoverRenderer.shared.privateThumbnail(path, store: store)
+        } else if let url = key.url {
+            image = await LibraryCoverRenderer.thumbnail(at: url, maxPixelSize: 840)
+        } else { return nil }
+        guard valid, !Task.isCancelled, let image else { return nil }
+        if images[key] == nil {
+            if order.count >= 24 { images.removeValue(forKey: order.removeFirst()) }
+            order.append(key)
+            images[key] = image
+        }
+        return images[key]
+    }
+}
+
 struct BookCoverImage: View {
     @Environment(\.colorScheme) private var scheme
     let book: Book
     private var title: String { book.title }
     private var author: String { book.author }
     private var format: BookFormat { book.format }
-    private struct Key: Hashable {
-        let url: URL?
-        let recipe: LibraryCoverRecipe?
-        let title: String
-        let author: String
-        let night: Bool
-    }
     let url: URL?
-    @State private var image: UIImage?
+    let cache: ShelfCoverCache?
+    @State private var loaded: (ShelfCoverCache.Key, UIImage)?
 
     var body: some View {
+        let key = ShelfCoverCache.Key(path: book.coverPath, url: url, recipe: book.coverRecipe,
+                                      title: title, author: author, night: scheme == .dark, scope: cache?.id)
         ZStack {
-            LinearGradient(
-                colors: [Color(red: 0.20, green: 0.31, blue: 0.27), Color(red: 0.45, green: 0.56, blue: 0.46)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            VStack(alignment: .leading, spacing: 8) {
-                Image(systemName: format.systemImage)
-                    .font(.title2)
-                Text(title)
-                    .font(.headline)
-                    .lineLimit(4)
-                    .multilineTextAlignment(.leading)
-                Text(author)
-                    .font(.caption)
-                    .lineLimit(1)
-            }
-            .foregroundStyle(.white.opacity(0.9))
-            .padding(16)
-
-            if let image {
-                Image(uiImage: image)
+            if let loaded, loaded.0 == key {
+                Image(uiImage: loaded.1)
                     .resizable()
                     .scaledToFill()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
+            } else {
+                LinearGradient(
+                    colors: [Color(red: 0.20, green: 0.31, blue: 0.27), Color(red: 0.45, green: 0.56, blue: 0.46)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                VStack(alignment: .leading, spacing: 8) {
+                    Image(systemName: format.systemImage)
+                        .font(.title2)
+                    Text(title)
+                        .font(.headline)
+                        .lineLimit(4)
+                        .multilineTextAlignment(.leading)
+                    Text(author)
+                        .font(.caption)
+                        .lineLimit(1)
+                }
+                .foregroundStyle(.white.opacity(0.9))
+                .padding(16)
             }
         }
-        .task(id: Key(url: url, recipe: book.coverRecipe, title: title, author: author, night: scheme == .dark)) {
-            image = nil
-            if let recipe = book.coverRecipe, recipe.source == .generated {
-                let draft = LibraryCoverDraft(book: book, recipe: recipe)
-                let rendered = await LibraryCoverRenderer.shared.preview(draft, compact: true, night: scheme == .dark)
-                guard !Task.isCancelled else { return }
-                if let rendered { image = rendered; return }
+        .task(id: key) {
+            if loaded?.0 == key { return }
+            loaded = nil
+            if let cache, let image = await cache.load(key, book: book), !Task.isCancelled {
+                loaded = (key, image)
+            } else if cache == nil, let url,
+                      let image = await LibraryCoverRenderer.thumbnail(at: url, maxPixelSize: 840), !Task.isCancelled {
+                loaded = (key, image)
             }
-            guard let url else { return }
-            let loaded = await LibraryCoverRenderer.thumbnail(at: url, maxPixelSize: 840)
-            if !Task.isCancelled { image = loaded }
         }
     }
 }

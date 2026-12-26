@@ -33,15 +33,25 @@ final class PrivateVaultSession: @unchecked Sendable {
     func decryptedBookURL(for book: Book) throws -> URL {
         lock.lock()
         defer { lock.unlock() }
-        if let cached = decryptedFiles[book.id], FileManager.default.fileExists(atPath: cached.path) {
+        // 按 fileName 索引，避免永久替换等换盘操作后仍命中同 book.id 的旧明文缓存。
+        if let cached = decryptedFiles[book.fileName], FileManager.default.fileExists(atPath: cached.path) {
             return cached
         }
         let data = try store.decryptFile(named: book.fileName, in: store.filesDir)
         try FileManager.default.createDirectory(at: readerDirectory, withIntermediateDirectories: true)
         let url = readerDirectory.appendingPathComponent("\(UUID().uuidString.lowercased()).\(book.format.rawValue)")
         try data.write(to: url, options: .atomic)
-        decryptedFiles[book.id] = url
+        decryptedFiles[book.fileName] = url
         return url
+    }
+
+    func invalidateDecryptedBook(fileName: String) {
+        lock.lock()
+        let removed = decryptedFiles.removeValue(forKey: fileName)
+        lock.unlock()
+        if let removed {
+            try? FileManager.default.removeItem(at: removed)
+        }
     }
 
     func decryptedCoverURL(for book: Book) throws -> URL? {
@@ -122,9 +132,13 @@ final class PrivateVaultStore: @unchecked Sendable {
     }
 
     func writeEncryptedBook(from plaintextURL: URL) throws -> String {
+        let data = try Data(contentsOf: plaintextURL, options: .mappedIfSafe)
+        return try writeEncryptedBook(data: data)
+    }
+
+    func writeEncryptedBook(data: Data) throws -> String {
         try prepareDirectories()
         let name = "\(UUID().uuidString.lowercased()).lrbook"
-        let data = try Data(contentsOf: plaintextURL, options: .mappedIfSafe)
         let sealed = try VaultCrypto.seal(data, using: key)
         try sealed.write(to: filesDir.appendingPathComponent(name), options: .atomic)
         return name
@@ -279,9 +293,9 @@ final class PrivateVaultStore: @unchecked Sendable {
             let expected = Dictionary(uniqueKeysWithValues: staged.map { ($0.source.id, $0.source) })
             try normal.deleteBooks(ids: ids, movingToVault: true, expected: expected)
         } catch {
-            // Never remove payloads until a compensating snapshot has been published.
-            try session.database.deleteBooks(ids: ids)
-            try session.persist()
+            // 补偿删除并尽力回滚快照；无论持久化是否再次抛错，都要清理未入库的新密文避免磁盘孤儿泄漏。
+            try? session.database.deleteBooks(ids: ids)
+            try? session.persist()
             for item in staged {
                 removeEncryptedFile(named: item.moved.fileName)
                 removeEncryptedFile(named: item.moved.coverPath)

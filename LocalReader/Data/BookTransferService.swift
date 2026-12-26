@@ -118,6 +118,14 @@ enum BookTransferService {
     private static let fm = FileManager.default
     private static let maxManifest: Int64 = 4 * 1024 * 1024
     private static let maxRecords: Int64 = 32 * 1024 * 1024
+    static func recordBytes(_ total: Int64, adding bytes: Int64) throws -> Int64 {
+        let limit: Int64 = 64 * 1024 * 1024
+        guard (0...limit).contains(total), (0...maxRecords).contains(bytes), bytes <= limit - total else {
+            throw BookTransferError.tooLarge
+        }
+        return total + bytes
+    }
+
     private static let maxCover: Int64 = 16 * 1024 * 1024
 
     private static func measure(_ url: URL, max: Int64) throws -> Int64 {
@@ -153,6 +161,7 @@ enum BookTransferService {
         let payload = work.root.appendingPathComponent("payload", isDirectory: true)
         try fm.createDirectory(at: payload, withIntermediateDirectories: false)
         let raw = choices.allSatisfy { $0.mode == .bookOnly }
+        var recordsTotal: Int64 = 0
         var manifest: [TransferManifest.Entry] = []
         for (i, choice) in choices.enumerated() {
             try Task.checkCancellation()
@@ -166,6 +175,9 @@ enum BookTransferService {
                 try fm.copyItem(at: source, to: out)
                 if choices.count == 1 { return BookTransferOutput(url: out, workspace: work) }
                 continue
+            }
+            guard !book.title.isEmpty, book.title.utf8.count <= 8192, book.author.utf8.count <= 8192 else {
+                throw BookTransferError.invalid
             }
             let id = UUID().uuidString.lowercased()
             let prefix = "books/\(id)/"
@@ -189,7 +201,9 @@ enum BookTransferService {
                                                         bookmarks: choice.bookmarks, highlights: choice.highlights)
                 if data.progress != nil || !data.bookmarks.isEmpty || !data.highlights.isEmpty {
                     try JSONEncoder().encode(data).write(to: payload.appendingPathComponent(prefix + "records.json"))
-                    records = try describe("records.json", limit: maxRecords)
+                    let part = try describe("records.json", limit: maxRecords)
+                    recordsTotal = try recordBytes(recordsTotal, adding: part.size)
+                    records = part
                 }
             }
             guard file != nil || records != nil else { throw BookTransferError.noRecords }
@@ -222,6 +236,7 @@ enum BookTransferService {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         let names = try await BookTransferArchive.unpack(url, into: folder)
+        let archived = try db.archivedIDs()
         var remaining = Set(names)
         guard remaining.count == names.count, remaining.remove("manifest.json") != nil else {
             throw BookTransferError.invalid
@@ -263,17 +278,18 @@ enum BookTransferService {
             if let cover { try validateCover(cover) }
             var records: BookTransferRecords?
             if let url = try validate(entry.records, "records.json", limit: maxRecords) {
-                recordsTotal += entry.records?.size ?? 0
-                guard recordsTotal <= 64 * 1024 * 1024 else { throw BookTransferError.tooLarge }
+                recordsTotal = try recordBytes(recordsTotal, adding: entry.records?.size ?? 0)
                 let parsed = try JSONDecoder().decode(BookTransferRecords.self, from: Data(contentsOf: url))
                 guard parsed.fileHash == entry.fileHash, parsed.format == entry.format else { throw BookTransferError.invalid }
                 records = parsed
             }
             let local = try db.book(hash: entry.fileHash)
-            let previous = try local.flatMap { try db.transferProgress(for: $0) }
+            let previous = try local.flatMap { archived.contains($0.id) ? nil : try db.transferProgress(for: $0) }
             var issue: String?
             if let local {
-                if local.format != entry.format || local.fileSize != entry.fileSize {
+                if archived.contains(local.id) {
+                    issue = "原书在已合并原件中，请先放回书架。"
+                } else if local.format != entry.format || local.fileSize != entry.fileSize {
                     issue = "原书格式或长度不符。"
                 } else if let records {
                     do { try db.validateTransferRecords(records, for: local) }

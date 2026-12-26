@@ -15,6 +15,35 @@ enum PrivateReadingStatsMode: String, Codable, CaseIterable, Identifiable {
 }
 
 enum ReadingStatsClock {
+    struct Slice {
+        let start: Date
+        let end: Date
+        let units: Int
+        var seconds: TimeInterval { end.timeIntervalSince(start) }
+    }
+
+    // Split only active spans. Calendar boundaries also handle repeated hours at DST changes.
+    static func slices(ending end: Date, duration: TimeInterval, units: Int,
+                       active: [DateInterval], calendar: Calendar) -> [Slice] {
+        let spans = active.isEmpty ? [DateInterval(start: end.addingTimeInterval(-duration), end: end)] : active
+        var result: [Slice] = []
+        var elapsed = 0.0, assigned = 0
+        for span in spans {
+            var start = span.start
+            repeat {
+                let boundary = calendar.dateInterval(of: .hour, for: start)?.end ?? span.end
+                let stop = boundary > start ? min(boundary, span.end) : span.end
+                elapsed += stop.timeIntervalSince(start)
+                let share = duration > 0 ? min(1, elapsed / duration) : 1
+                let cumulative = share >= 1 ? units : Int((Double(units) * share).rounded())
+                result.append(Slice(start: start, end: stop, units: cumulative - assigned))
+                assigned = cumulative
+                start = stop
+            } while start < span.end
+        }
+        return result
+    }
+
     static func dayKey(for date: Date, calendar: Calendar = .current) -> String {
         let components = calendar.dateComponents([.year, .month, .day], from: date)
         return String(
@@ -79,6 +108,18 @@ struct DailyBookReadingDetail: Identifiable, Hashable {
 struct ActiveReadingTimer: Equatable {
     static let maxUnattendedSegmentSeconds: TimeInterval = 600
 
+    private(set) var activeIntervals: [DateInterval] = []
+
+    private mutating func account(from start: Date, to end: Date) {
+        guard end > start else { return }
+        accumulatedSeconds += end.timeIntervalSince(start)
+        if let last = activeIntervals.last, last.end == start {
+            activeIntervals[activeIntervals.count - 1] = DateInterval(start: last.start, end: end)
+        } else {
+            activeIntervals.append(DateInterval(start: start, end: end))
+        }
+    }
+
     private(set) var accumulatedSeconds: TimeInterval = 0
     private(set) var activeSegmentStart: Date?
     private(set) var lastInteractionAt: Date?
@@ -95,7 +136,7 @@ struct ActiveReadingTimer: Equatable {
         guard isRunning else { return }
         if let segmentStart = activeSegmentStart {
             let effectiveEnd = cappedEnd(for: segmentStart, lastInteraction: lastInteractionAt, candidateEnd: now)
-            accumulatedSeconds += max(0, effectiveEnd.timeIntervalSince(segmentStart))
+            account(from: segmentStart, to: effectiveEnd)
         }
         activeSegmentStart = now
         lastInteractionAt = now
@@ -105,7 +146,7 @@ struct ActiveReadingTimer: Equatable {
         guard isRunning else { return }
         if let segmentStart = activeSegmentStart {
             let effectiveEnd = cappedEnd(for: segmentStart, lastInteraction: lastInteractionAt, candidateEnd: now)
-            accumulatedSeconds += max(0, effectiveEnd.timeIntervalSince(segmentStart))
+            account(from: segmentStart, to: effectiveEnd)
         }
         activeSegmentStart = nil
         lastInteractionAt = nil

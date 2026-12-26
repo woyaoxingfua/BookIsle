@@ -10,6 +10,8 @@ final class LocalReaderUITests: XCTestCase {
         if name.contains("testVaultTimeoutPrompt") || name.contains("testVaultPickerBatch") {
             app.launchArguments.append("-uiTestVaultTimeout")
         }
+        if name.contains("testTXTLongPress") { app.launchArguments.append("-uiTestReaderGestures") }
+        if name.contains("testShelfWidth") { app.launchArguments += ["-uiTestGallery", "-uiTestManyBooks"] }
         if name.contains("testOrganization") { app.launchArguments.append("-uiTestOrganization") }
         if name.contains("testBookImportPreview") { app.launchArguments.append("-uiTestTransfer") }
         if name.contains("testTXTRevisionConfirmation") {
@@ -241,6 +243,24 @@ final class LocalReaderUITests: XCTestCase {
         closePanel(named: "书籍信息")
     }
 
+    func testPermanentRewriteReloadsOpenTXT() {
+        openBook("txt")
+        tap(element("reader-tool-txt-rules"))
+        let find = element("txt-quick-find")
+        tap(find)
+        find.typeText("出发")
+        let replacement = element("txt-quick-replace")
+        tap(replacement)
+        replacement.typeText("Start")
+        tap(element("txt-permanent-replace-preview"))
+        tap(app.buttons["永久替换 1 处"].firstMatch, timeout: 12)
+        XCTAssertTrue(app.staticTexts["已永久替换 1 处并更新本地文件。"].waitForExistence(timeout: 12))
+        closePanel(named: "TXT 分章与净化")
+        tap(element("reader-tool-toc"))
+        XCTAssertTrue(element("toc-第一章 Start").waitForExistence(timeout: 8))
+        XCTAssertFalse(element("toc-第一章 出发").exists)
+    }
+
     func testReadingFlowAcrossAllFormats() {
         XCTAssertTrue(app.navigationBars["我的书架"].waitForExistence(timeout: 15))
         XCTAssertTrue(element("library-sort-filter").waitForExistence(timeout: 8), "书架未显示排序筛选入口")
@@ -460,6 +480,50 @@ final class LocalReaderUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["新增 0 本，合并 1 本，跳过 0 本，失败 0 本。"].waitForExistence(timeout: 12))
         tap(app.navigationBars["导入阅读存档"].buttons["完成"])
         XCTAssertTrue(element("book-txt").waitForExistence(timeout: 10))
+    }
+
+    func testShelfWidthAndDirectExport() throws {
+        let cards = app.buttons.matching(identifier: "book-txt")
+        XCTAssertTrue(cards.firstMatch.waitForExistence(timeout: 60))
+        func checkColumns() throws {
+            // Lazy grids recycle offscreen cards. Read all frames from a single snapshot.
+            let root = try app.snapshot()
+            var frames: [CGRect] = []
+            func visit(_ node: XCUIElementSnapshot) {
+                if node.identifier == "book-txt", node.frame.intersects(root.frame) {
+                    frames.append(node.frame)
+                }
+                for child in node.children { visit(child) }
+            }
+            visit(root)
+            XCTAssertGreaterThanOrEqual(frames.count, 3)
+            XCTAssertGreaterThan(frames.map(\.maxX).max() ?? 0, root.frame.width * 0.85)
+        }
+        try checkColumns()
+        app.swipeUp()
+        try checkColumns()
+        app.swipeDown()
+        try checkColumns()
+        tap(element("book-menu-txt"))
+        tap(app.buttons["导出本书与阅读数据"].firstMatch)
+        XCTAssertTrue(element("transfer-export-mode").waitForExistence(timeout: 8))
+    }
+
+    func testTXTLongPressKeepsPageOnBothSides() {
+        openBook("txt")
+        let progress = element("reader-progress-label")
+        let first = progress.label
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.82, dy: 0.47)).tap()
+        let changed = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label != %@", first), object: progress)
+        XCTAssertEqual(XCTWaiter().wait(for: [changed], timeout: 8), .completed)
+        let second = progress.label
+        for side in [0.2, 0.8] {
+            app.coordinate(withNormalizedOffset: CGVector(dx: side, dy: 0.46)).press(forDuration: 0.8)
+            let highlight = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "划线 / 笔记")).firstMatch
+            XCTAssertTrue(highlight.waitForExistence(timeout: 5))
+            XCTAssertEqual(progress.label, second)
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.58)).tap()
+        }
     }
 
     func testBookExportChoices() {

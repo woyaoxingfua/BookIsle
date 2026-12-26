@@ -317,6 +317,7 @@ extension AppDatabase {
                                      bookmarks: Bool, highlights: Bool) throws -> BookTransferRecords {
         guard let live = try Row.fetchOne(db, sql: """
             SELECT txt_append_start_utf16 FROM books WHERE id = ? AND file_hash = ? AND file_name = ? AND format = ?
+            AND id NOT IN (SELECT source FROM merged_books)
             """, arguments: [book.id, book.fileHash, book.fileName, book.format.rawValue])
         else { throw TransferRecordError.wrongEdition }
         var result = BookTransferRecords(fileHash: book.fileHash, format: book.format, bookmarks: [], highlights: [])

@@ -2,6 +2,28 @@ import Combine
 import SwiftUI
 import UIKit
 
+// A stationary finger must never become a page tap when UIKit finishes selecting text.
+final class TXTPageTap: UITapGestureRecognizer {
+    private var down: TimeInterval?
+    static func isShortTap(duration: TimeInterval, hasSelection: Bool) -> Bool {
+        !hasSelection && duration >= 0 && duration < 0.25
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        down = touches.first?.timestamp
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard let down, let up = touches.first?.timestamp,
+              Self.isShortTap(duration: up - down, hasSelection: false) else {
+            state = .failed
+            return
+        }
+        super.touchesEnded(touches, with: event)
+    }
+}
+
 struct TXTReaderView: UIViewControllerRepresentable {
     let exitMotion: ReaderExitMotion
     let fileURL: URL
@@ -103,6 +125,9 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     private var anchorLineDelta: CGFloat?
     private var followsScroll = false
     private var pagingVertically = false
+    private var touchBeganAt: CFTimeInterval = 0
+    private var selectionDuringTouch = false
+    private var scrollRemainder: CGFloat = 0
     private var lastScrollSample: CFTimeInterval = 0
     private var lastSampleY: CGFloat = -.infinity
     private var crossingDirection: Int?
@@ -150,6 +175,8 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     private let pageContainer = UIView()
     private let backgroundImageView = UIImageView()
     private let textView = UITextView(usingTextLayoutManager: false)
+    private let measureTextView = UITextView(usingTextLayoutManager: false)
+    private let singlePageMeasureView = UITextView(usingTextLayoutManager: false)
     private let verticalTextView = UITextView(usingTextLayoutManager: false)
     private let messageLabel = UILabel()
     private let crossPageHintLabel = UILabel()
@@ -238,14 +265,14 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
 
         configureTextView(textView, scrollEnabled: false)
         pageContainer.addSubview(textView)
+        // 离屏测量视图与显示视图共享相同的 TextKit 1 与字体替换管线，避免分页行高失配。
+        configureTextView(measureTextView, scrollEnabled: false)
+        configureTextView(singlePageMeasureView, scrollEnabled: false)
         configureTextView(verticalTextView, scrollEnabled: true)
-        // updateContentRect already accounts for safe areas in textContainerInset.
-        // A second automatic correction can move the text during a transform.
-        verticalTextView.contentInsetAdjustmentBehavior = .never
         verticalTextView.isHidden = true
         verticalTextView.delegate = self
 
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let tap = TXTPageTap(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
         tap.delegate = self
         pageContainer.addGestureRecognizer(tap)
@@ -270,7 +297,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         tap.require(toFail: pan)
         interactivePan = pan
 
-        let verticalTap = UITapGestureRecognizer(target: self, action: #selector(handleVerticalTap(_:)))
+        let verticalTap = TXTPageTap(target: self, action: #selector(handleVerticalTap(_:)))
         verticalTap.cancelsTouchesInView = false
         verticalTap.delegate = self
         verticalTextView.addGestureRecognizer(verticalTap)
@@ -296,21 +323,50 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         center.jumpHandler = { [weak self] locator in
             self?.jump(to: locator)
         }
+        center.jumpToProgressionHandler = { [weak self] fraction in
+            guard let self, self.source.length > 0 else { return }
+            let clamped = min(max(fraction, 0), 1)
+            let target = min(max(Int((clamped * Double(self.source.length)).rounded()), 0), self.source.length - 1)
+            let chapter = self.resolvedChapters.last(where: { $0.startUTF16 <= target }) ?? self.resolvedChapters.first
+            let chapterIndex = chapter?.index ?? 0
+            let chapterOffset = max(0, target - (chapter?.startUTF16 ?? 0))
+            self.jump(to: .txt(TXTLocator(
+                chapterIndex: chapterIndex,
+                utf16Offset: chapterOffset,
+                progression: clamped,
+                absoluteUTF16: target
+            )))
+        }
         center.stepPageHandler = { [weak self] delta in
             self?.stepPage(by: delta) ?? false
         }
         center.smoothScrollHandler = { [weak self] points in
             guard let self, self.preferences.pageTurnMode == .verticalScroll, points > 0 else { return false }
+            let scroll = self.verticalTextView
+            guard scroll.selectedRange.length == 0 else { return false }
+            if scroll.isTracking || scroll.isDragging || scroll.isDecelerating || self.pagingVertically {
+                self.scrollRemainder = 0
+                return true
+            }
             let adjusted = self.verticalTextView.adjustedContentInset
             let minY = -adjusted.top
             let maxY = max(minY, self.verticalTextView.contentSize.height - self.verticalTextView.bounds.height + adjusted.bottom)
             let currentY = self.verticalTextView.contentOffset.y
             guard currentY < maxY - 2 else {
+                if self.windowed && NSMaxRange(self.windowRange) < self.source.length {
+                    if self.pendingOffset == nil {
+                        self.shiftWindowIfNeeded(top: max(NSMaxRange(self.windowRange) - 1, 0))
+                    }
+                    return true
+                }
                 self.center.onReachBookEnd?()
                 return false
             }
-            let nextY = min(maxY, currentY + points)
-            self.verticalTextView.setContentOffset(CGPoint(x: 0, y: nextY), animated: false)
+            // UIKit rounds offsets to device pixels. Carry the rounding error to the next frame.
+            let desired = min(maxY, currentY + points + self.scrollRemainder)
+            let windowBefore = self.windowRange
+            scroll.setContentOffset(CGPoint(x: 0, y: desired), animated: false)
+            self.scrollRemainder = windowBefore == self.windowRange ? min(1, max(-1, desired - scroll.contentOffset.y)) : 0
             return true
         }
 
@@ -322,8 +378,18 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         view.isEditable = false
         view.isSelectable = true
         view.isScrollEnabled = scrollEnabled
+        view.contentInsetAdjustmentBehavior = .never
+        view.clipsToBounds = true
         view.textContainerInset = .zero
         view.textContainer.lineFragmentPadding = 0
+        view.textContainer.maximumNumberOfLines = 0
+        view.textContainer.lineBreakMode = .byWordWrapping
+        view.layoutManager.usesFontLeading = true
+        if !scrollEnabled {
+            // 禁止容器高度截断字形，防止段末不可见的 paragraphSpacing 导致整行被丢弃。
+            view.textContainer.widthTracksTextView = false
+            view.textContainer.heightTracksTextView = false
+        }
         view.adjustsFontForContentSizeCategory = false
         view.dataDetectorTypes = []
         view.autocorrectionType = .no
@@ -621,9 +687,14 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             }
             anchor = live
             let lm = verticalTextView.layoutManager
-            let glyph = lm.glyphIndexForCharacter(at: min(visibleRenderedRange().location, nsRendered.length - 1))
-            let line = lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            anchorLineDelta = verticalTextView.contentOffset.y - line.minY
+            if nsRendered.length > 0, lm.numberOfGlyphs > 0 {
+                let safeChar = min(max(visibleRenderedRange().location, 0), nsRendered.length - 1)
+                let glyph = lm.glyphIndexForCharacter(at: safeChar)
+                if glyph < lm.numberOfGlyphs {
+                    let line = lm.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                    anchorLineDelta = verticalTextView.contentOffset.y - line.minY
+                }
+            }
         }
         defer { anchorLineDelta = nil }
         let next = direction > 0 ? NSMaxRange(slice) : slice.location - 1
@@ -728,13 +799,14 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let bottom = insets.bottom + (preferences.showReaderFooter ? 30 : 12)
         if preferences.pageTurnMode == .verticalScroll {
             let width = max(view.bounds.width, 1)
-            let height = max(view.bounds.height, 1)
-            let signature = "\(width)-\(height)-\(top)-\(bottom)-\(horizontal)"
+            let visibleHeight = max(view.bounds.height - top - bottom, 1)
+            let signature = "\(width)-\(visibleHeight)-\(top)-\(bottom)-\(horizontal)"
             let changed = signature != lastVerticalSignature
             lastVerticalSignature = signature
             if changed {
-                verticalTextView.frame = view.bounds
-                verticalTextView.textContainerInset = UIEdgeInsets(top: top, left: horizontal, bottom: bottom, right: horizontal)
+                // 将滚动视图本身裁切在页眉与页脚之间的安全净空区，防止正文滚入状态栏/页眉/页脚下方重叠。
+                verticalTextView.frame = CGRect(x: 0, y: top, width: width, height: visibleHeight)
+                verticalTextView.textContainerInset = UIEdgeInsets(top: 0, left: horizontal, bottom: 0, right: horizontal)
             }
             pageContainer.isHidden = true
             verticalTextView.isHidden = false
@@ -745,11 +817,12 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let width = view.bounds.width - horizontal * 2
         let height = view.bounds.height - top - bottom
         guard width > 40, height > 80 else { return false }
-        let newRect = CGRect(x: horizontal, y: top, width: width, height: height)
-        let changed = newRect.integral != contentRect.integral
+        let newRect = CGRect(x: horizontal, y: top, width: floor(width), height: floor(height))
+        let changed = newRect != contentRect
         contentRect = newRect
         if changed { pageContainer.frame = newRect }
         textView.frame = pageContainer.bounds
+        textView.textContainer.size = CGSize(width: pageContainer.bounds.width, height: CGFloat.greatestFiniteMagnitude)
         return changed
     }
 
@@ -778,8 +851,8 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         #endif
         if preferences.pageTurnMode == .verticalScroll {
             pages = []
-            hasPositioned = true
             buildVerticalText(anchorOriginal: anchorOriginal, resetSelection: resetSelection)
+            hasPositioned = true
         } else {
             guard contentRect.width > 20, contentRect.height > 20 else { return }
             pageCache.removeAll(keepingCapacity: true)
@@ -787,7 +860,11 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             guard !rebuilt.isEmpty else {
                 pages = []
                 messageLabel.isHidden = false
-                messageLabel.text = "当前页面尺寸过小，无法排版。"
+                if sanitized.renderedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !renderRules.isEmpty {
+                    messageLabel.text = "当前内容已被净化规则隐藏，可翻页或调整净化规则。"
+                } else {
+                    messageLabel.text = "当前页面尺寸过小，无法排版。"
+                }
                 return
             }
             messageLabel.isHidden = true
@@ -815,60 +892,102 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let originalLength = source.length
         var result: [Page] = []
 
-        for chapter in visibleChapters {
-            let originalRange = localRange(NSRange(location: chapter.startUTF16, length: chapter.lengthUTF16))
-            guard originalRange.length > 0 else { continue }
+        measureTextView.textContainer.size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        singlePageMeasureView.textContainer.size = CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
+        defer {
+            measureTextView.attributedText = nil
+            singlePageMeasureView.attributedText = nil
+        }
+
+        func singlePageOverflows(rendered: NSRange) -> Bool {
+            let pageAttr = makeAttributedString(
+                renderedRange: rendered,
+                applyHighlights: false,
+                sanitized: sanitized
+            )
+            singlePageMeasureView.attributedText = pageAttr
+            let lm = singlePageMeasureView.layoutManager
+            lm.ensureLayout(for: singlePageMeasureView.textContainer)
+            let count = lm.numberOfGlyphs
+            guard count > 0 else { return false }
+            let firstRect = lm.lineFragmentRect(forGlyphAt: 0, effectiveRange: nil)
+            let lastRect = lm.lineFragmentRect(forGlyphAt: count - 1, effectiveRange: nil)
+            let lastUsed = lm.lineFragmentUsedRect(forGlyphAt: count - 1, effectiveRange: nil)
+            let visualBottom = max(lastUsed.maxY, lastRect.minY + lastUsed.height) - firstRect.minY
+            return visualBottom > height - 0.5
+        }
+
+        func paginate(originalRange: NSRange, chapterIndex: Int, chapterTitle: String, skipWhitespaceOnly: Bool) {
+            guard originalRange.length > 0 else { return }
             let renderedRange = sanitized.renderedRange(forOriginal: originalRange)
-            guard renderedRange.length > 0, renderedRange.location < nsRendered.length else { continue }
+            guard renderedRange.length > 0, renderedRange.location < nsRendered.length else { return }
             let safeRenderedRange = NSRange(
                 location: renderedRange.location,
                 length: min(renderedRange.length, nsRendered.length - renderedRange.location)
             )
+            if skipWhitespaceOnly {
+                let textSlice = nsRendered.substring(with: safeRenderedRange)
+                guard !textSlice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            }
             let attributed = makeAttributedString(
                 renderedRange: safeRenderedRange,
                 applyHighlights: false,
                 sanitized: sanitized
             )
-            let storage = NSTextStorage(attributedString: attributed)
-            let layoutManager = NSLayoutManager()
-            layoutManager.usesFontLeading = true
-            let container = NSTextContainer(
-                size: CGSize(width: width, height: CGFloat.greatestFiniteMagnitude)
-            )
-            container.lineFragmentPadding = 0
-            container.maximumNumberOfLines = 0
-            container.lineBreakMode = .byWordWrapping
-            layoutManager.addTextContainer(container)
-            storage.addLayoutManager(layoutManager)
-            layoutManager.ensureLayout(for: container)
+            // 使用离屏 UITextView 触发与实际显示完全一致的字体替换与 TextKit 1 排版。
+            measureTextView.attributedText = attributed
+            let layoutManager = measureTextView.layoutManager
+            layoutManager.ensureLayout(for: measureTextView.textContainer)
 
             let glyphCount = layoutManager.numberOfGlyphs
-            guard glyphCount > 0 else { continue }
+            guard glyphCount > 0 else { return }
 
             var pageGlyphStart = 0
+            var lastLineStartGlyph = 0
             var pageTop: CGFloat?
             var glyph = 0
 
-            func emitPage(glyphEnd: Int) {
-                guard glyphEnd > pageGlyphStart else { return }
-                let glyphRange = NSRange(location: pageGlyphStart, length: glyphEnd - pageGlyphStart)
-                let charRange = layoutManager.characterRange(forGlyphRange: glyphRange, actualGlyphRange: nil)
-                guard charRange.length > 0 else { return }
-                let rendered = NSRange(
+            @discardableResult
+            func emitPage(glyphEnd: Int, fallbackGlyphEnd: Int?) -> Int {
+                guard glyphEnd > pageGlyphStart else { return glyphEnd }
+                var chosenEnd = glyphEnd
+                var charRange = layoutManager.characterRange(
+                    forGlyphRange: NSRange(location: pageGlyphStart, length: chosenEnd - pageGlyphStart),
+                    actualGlyphRange: nil
+                )
+                guard charRange.length > 0 else { return chosenEnd }
+                var rendered = NSRange(
                     location: safeRenderedRange.location + charRange.location,
                     length: charRange.length
                 )
+                // 若本页跨页断段（末字符不是换行）且包含多行，用独立离屏视图校验防止标点避头尾导致多折 1 行溢出。
+                if let fallback = fallbackGlyphEnd, fallback > pageGlyphStart, rendered.length > 0 {
+                    let lastUnit = nsRendered.character(at: NSMaxRange(rendered) - 1)
+                    if lastUnit != 0x0A, singlePageOverflows(rendered: rendered) {
+                        chosenEnd = fallback
+                        charRange = layoutManager.characterRange(
+                            forGlyphRange: NSRange(location: pageGlyphStart, length: chosenEnd - pageGlyphStart),
+                            actualGlyphRange: nil
+                        )
+                        guard charRange.length > 0 else { return chosenEnd }
+                        rendered = NSRange(
+                            location: safeRenderedRange.location + charRange.location,
+                            length: charRange.length
+                        )
+                    }
+                }
                 let mapped = sanitized.originalRange(forRendered: rendered)
                 let start = min(max(windowRange.location + mapped.location, 0), originalLength - 1)
                 let end = min(max(windowRange.location + NSMaxRange(mapped), start + 1), originalLength)
                 result.append(
                     Page(
-                        chapterIndex: chapter.index,
-                        chapterTitle: chapter.title,
+                        chapterIndex: chapterIndex,
+                        chapterTitle: chapterTitle,
                         renderedRange: rendered,
                         originalRange: NSRange(location: start, length: max(1, end - start))
                     )
                 )
+                return chosenEnd
             }
 
             while glyph < glyphCount {
@@ -877,21 +996,71 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
                     forGlyphAt: glyph,
                     effectiveRange: &lineGlyphRange
                 )
+                let usedRect = layoutManager.lineFragmentUsedRect(
+                    forGlyphAt: glyph,
+                    effectiveRange: nil
+                )
                 let lineEnd = min(max(NSMaxRange(lineGlyphRange), glyph + 1), glyphCount)
                 if pageTop == nil { pageTop = lineRect.minY }
-                let usedHeight = lineRect.maxY - (pageTop ?? lineRect.minY)
+                let visualBottom = max(usedRect.maxY, lineRect.minY + usedRect.height) - (pageTop ?? lineRect.minY)
 
-                if usedHeight > height + 0.5, glyph > pageGlyphStart {
-                    emitPage(glyphEnd: glyph)
-                    pageGlyphStart = glyph
-                    pageTop = lineRect.minY
+                if visualBottom > height - 0.5, glyph > pageGlyphStart {
+                    let nextStart = emitPage(
+                        glyphEnd: glyph,
+                        fallbackGlyphEnd: lastLineStartGlyph > pageGlyphStart ? lastLineStartGlyph : nil
+                    )
+                    pageGlyphStart = nextStart
+                    lastLineStartGlyph = nextStart
+                    glyph = nextStart
+                    pageTop = layoutManager.lineFragmentRect(forGlyphAt: min(glyph, glyphCount - 1), effectiveRange: nil).minY
                     continue
                 }
+                lastLineStartGlyph = glyph
                 glyph = lineEnd
             }
             if pageGlyphStart < glyphCount {
-                emitPage(glyphEnd: glyphCount)
+                let nextStart = emitPage(
+                    glyphEnd: glyphCount,
+                    fallbackGlyphEnd: lastLineStartGlyph > pageGlyphStart ? lastLineStartGlyph : nil
+                )
+                if nextStart < glyphCount {
+                    emitPage(glyphEnd: glyphCount, fallbackGlyphEnd: nil)
+                }
             }
+        }
+
+        // 若首个章节前存在 1-72 字短前言/简介（未达到分章检测建章阈值），
+        // 直接并入首章开头一起排版，既不丢字也不产生只有几行字的孤立空白页。
+        let firstChapter = resolvedChapters.first
+        let hasShortPrefix = (firstChapter?.startUTF16 ?? 0) > 0
+        var handledPrefix = false
+
+        for chapter in visibleChapters {
+            var originalRange = localRange(NSRange(location: chapter.startUTF16, length: chapter.lengthUTF16))
+            if hasShortPrefix, !handledPrefix, chapter.index == firstChapter?.index, let first = firstChapter {
+                let prefixOriginal = localRange(NSRange(location: 0, length: first.startUTF16))
+                if prefixOriginal.length > 0 {
+                    let end = max(NSMaxRange(prefixOriginal), NSMaxRange(originalRange))
+                    originalRange = NSRange(location: prefixOriginal.location, length: end - prefixOriginal.location)
+                    handledPrefix = true
+                }
+            }
+            paginate(
+                originalRange: originalRange,
+                chapterIndex: chapter.index,
+                chapterTitle: chapter.title,
+                skipWhitespaceOnly: false
+            )
+        }
+        // 极端情况下当前窗口仅包含短前言且尚未到达首章标题，兜底单独排版。
+        if hasShortPrefix, !handledPrefix, let first = firstChapter {
+            let prefixOriginal = localRange(NSRange(location: 0, length: first.startUTF16))
+            paginate(
+                originalRange: prefixOriginal,
+                chapterIndex: first.index,
+                chapterTitle: "前言",
+                skipWhitespaceOnly: true
+            )
         }
         return result
     }
@@ -1052,6 +1221,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         )
         if pageCache.count >= 5 { pageCache = pageCache.filter { abs($0.key - currentPageIndex) <= 2 } }
         pageCache[currentPageIndex] = attributed
+        textView.textContainer.size = CGSize(width: textView.bounds.width, height: CGFloat.greatestFiniteMagnitude)
         textView.attributedText = attributed
         if resetSelection {
             textView.selectedRange = NSRange(location: 0, length: 0)
@@ -1146,13 +1316,17 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let bottomY = max(topY, topY + verticalTextView.bounds.height)
         let container = verticalTextView.textContainer
         let layoutManager = verticalTextView.layoutManager
+        let glyphCount = layoutManager.numberOfGlyphs
+        guard glyphCount > 0 else {
+            return NSRange(location: 0, length: 0)
+        }
         let topGlyph = min(
             max(layoutManager.glyphIndex(for: CGPoint(x: 1, y: topY), in: container), 0),
-            max(layoutManager.numberOfGlyphs - 1, 0)
+            glyphCount - 1
         )
         let bottomGlyph = min(
             max(layoutManager.glyphIndex(for: CGPoint(x: 1, y: bottomY), in: container), 0),
-            max(layoutManager.numberOfGlyphs - 1, 0)
+            glyphCount - 1
         )
         let topChar = layoutManager.characterIndexForGlyph(at: topGlyph)
         let bottomChar = layoutManager.characterIndexForGlyph(at: bottomGlyph)
@@ -1173,12 +1347,15 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             renderedOffset = min(max(mapped.location, 0), nsRendered.length - 1)
         }
         verticalTextView.layoutIfNeeded()
-        verticalTextView.layoutManager.ensureLayout(for: verticalTextView.textContainer)
-        let glyphRange = verticalTextView.layoutManager.glyphRange(
+        let lm = verticalTextView.layoutManager
+        lm.ensureLayout(for: verticalTextView.textContainer)
+        guard lm.numberOfGlyphs > 0 else { return }
+        let glyphRange = lm.glyphRange(
             forCharacterRange: NSRange(location: renderedOffset, length: 1),
             actualCharacterRange: nil
         )
-        let rect = verticalTextView.layoutManager.boundingRect(
+        guard glyphRange.location < lm.numberOfGlyphs else { return }
+        let rect = lm.boundingRect(
             forGlyphRange: glyphRange,
             in: verticalTextView.textContainer
         )
@@ -1186,7 +1363,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let adjusted = verticalTextView.adjustedContentInset
         let minY = -adjusted.top
         let maxY = max(minY, verticalTextView.contentSize.height - verticalTextView.bounds.height + adjusted.bottom)
-        let line = verticalTextView.layoutManager.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
+        let line = lm.lineFragmentRect(forGlyphAt: glyphRange.location, effectiveRange: nil)
         let desired = anchorLineDelta.map { line.minY + $0 } ?? (rect.minY + inset.top - adjusted.top - 8)
         let targetY = min(max(desired, minY), maxY)
         verticalTextView.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
@@ -1203,9 +1380,9 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         verticalTextView.setContentOffset(CGPoint(x: 0, y: target), animated: true)
     }
 
-    private func reportVerticalProgress(force: Bool) {
+    private func reportVerticalProgress(force: Bool, visible: NSRange? = nil) {
         guard preferences.pageTurnMode == .verticalScroll, let sanitized, source.length > 0 else { return }
-        let visibleRendered = visibleRenderedRange()
+        let visibleRendered = visible ?? visibleRenderedRange()
         let originalStart = mappedOriginalOffset(renderedOffset: visibleRendered.location, sanitized: sanitized)
         let finalWindow = NSMaxRange(windowRange) == source.length
         let reachedEnd = finalWindow && !changingWindow && verticalTextView.bounds.height > 0
@@ -1286,10 +1463,10 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             guard now - lastScrollSample >= 0.10 || abs(y - lastSampleY) > scrollView.bounds.height * 0.45 else { return }
             lastScrollSample = now
             lastSampleY = y
-            reportVerticalProgress(force: false)
-            guard windowed, pendingOffset == nil, !pagingVertically,
-                  let top = currentOriginalOffset() else { return }
-            shiftWindowIfNeeded(top: top)
+            let visible = visibleRenderedRange()
+            reportVerticalProgress(force: false, visible: visible)
+            guard windowed, pendingOffset == nil, !pagingVertically, let sanitized else { return }
+            shiftWindowIfNeeded(top: mappedOriginalOffset(renderedOffset: visible.location, sanitized: sanitized))
         }
     }
 
@@ -1357,7 +1534,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     }
 
     private func stepPage(by delta: Int) -> Bool {
-        guard delta != 0, source.length > 0 else { return false }
+        guard delta != 0, source.length > 0, !hasTextSelection else { return false }
         if preferences.pageTurnMode == .verticalScroll {
             let adjusted = verticalTextView.adjustedContentInset
             let minY = -adjusted.top
@@ -1749,10 +1926,6 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let dimMax = coverDimMaxAlpha
         guard let snapshot = activeCoverSnapshot else { return }
 
-        if preferences.pageTurnMode == .pageCurl {
-            activeCurlView?.applyProgress(clamped)
-            return
-        }
         switch preferences.pageTurnMode {
         case .coverSmooth:
             if delta > 0 {
@@ -1950,8 +2123,16 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         }
     }
 
+    private var hasTextSelection: Bool {
+        (preferences.pageTurnMode == .verticalScroll ? verticalTextView : textView).selectedRange.length > 0
+    }
+
+    func textViewDidChangeSelection(_ view: UITextView) {
+        if view.selectedRange.length > 0 { selectionDuringTouch = true }
+    }
+
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended else { return }
+        guard recognizer.state == .ended, !selectionDuringTouch, !hasTextSelection else { return }
         let location = recognizer.location(in: pageContainer)
         let fraction = pageContainer.bounds.width > 0 ? location.x / pageContainer.bounds.width : 0.5
         let action = ReaderTapZoneResolver.action(xFraction: fraction, preset: preferences.pageTurnTapPreset)
@@ -1964,7 +2145,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
 
     @objc private func handleVerticalTap(_ recognizer: UITapGestureRecognizer) {
         guard recognizer.state == .ended, preferences.pageTurnMode == .verticalScroll else { return }
-        guard verticalTextView.selectedRange.length == 0 else { return }
+        guard !selectionDuringTouch, !hasTextSelection else { return }
         let location = recognizer.location(in: verticalTextView)
         let fraction = verticalTextView.bounds.width > 0 ? location.x / verticalTextView.bounds.width : 0.5
         let action = ReaderTapZoneResolver.action(xFraction: fraction, preset: preferences.pageTurnTapPreset)
@@ -1976,10 +2157,12 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     }
 
     @objc private func handleSwipeLeft() {
+        guard !selectionDuringTouch, !hasTextSelection else { return }
         turnPage(by: 1)
     }
 
     @objc private func handleSwipeRight() {
+        guard !selectionDuringTouch, !hasTextSelection else { return }
         turnPage(by: -1)
     }
 
@@ -1987,13 +2170,16 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         _ gestureRecognizer: UIGestureRecognizer,
         shouldReceive touch: UITouch
     ) -> Bool {
-        if gestureRecognizer.view === verticalTextView {
-            return verticalTextView.selectedRange.length == 0
-        }
-        return textView.selectedRange.length == 0
+        touchBeganAt = touch.timestamp
+        selectionDuringTouch = hasTextSelection
+        return !selectionDuringTouch
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard !selectionDuringTouch, !hasTextSelection else { return false }
+        if gestureRecognizer === interactivePan || gestureRecognizer is UISwipeGestureRecognizer {
+            guard CACurrentMediaTime() - touchBeganAt < 0.3 else { return false }
+        }
         if gestureRecognizer === interactivePan, let pan = interactivePan {
             guard (preferences.pageTurnMode == .coverSmooth || preferences.pageTurnMode == .slide || preferences.pageTurnMode == .pageCurl),
                   !holdingExitLayout,

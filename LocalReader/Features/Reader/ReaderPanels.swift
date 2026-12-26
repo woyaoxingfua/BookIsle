@@ -580,9 +580,28 @@ private struct InBookSearchPanel: View {
         didSearch = true
         let database = env.database
         let bookId = book.id
+        let conversion = env.preferences.chineseConversion
         searchTask = Task {
             let hits = await Task.detached(priority: .userInitiated) {
-                (try? database.searchContent(query: trimmed, bookId: bookId, limit: 80)) ?? []
+                var queries = [trimmed]
+                let inverseMode: ChineseConversionMode? = switch conversion {
+                case .none: nil
+                case .simplifiedToTraditional: .traditionalToSimplified
+                case .traditionalToSimplified: .simplifiedToTraditional
+                }
+                if let inverseMode {
+                    let alt = ChineseVariantConverter.convert(trimmed, mode: inverseMode)
+                    if alt != trimmed && !alt.isEmpty { queries.append(alt) }
+                }
+                var merged: [SearchHit] = []
+                var seen = Set<String>()
+                for q in queries {
+                    let found = (try? database.searchContent(query: q, bookId: bookId, limit: 80)) ?? []
+                    for hit in found where seen.insert(hit.id).inserted {
+                        merged.append(hit)
+                    }
+                }
+                return merged
             }.value
             guard !Task.isCancelled else { return }
             results = hits

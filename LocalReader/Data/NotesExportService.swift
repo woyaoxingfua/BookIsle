@@ -85,7 +85,8 @@ enum NotesExportService {
     }
 
     static func exportLibrary(database: AppDatabase, exportedAt: Date = Date()) throws -> URL? {
-        let books = try database.fetchBooks()
+        let archived = (try? database.archivedIDs()) ?? []
+        let books = try database.fetchBooks().filter { !archived.contains($0.id) }
         var notes: [BookNotes] = []
         for book in books {
             let bookmarks = try database.bookmarks(bookId: book.id)

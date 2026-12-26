@@ -190,9 +190,23 @@ enum PrivateVaultBackup {
 
         let archive = try await Archive(url: innerZipURL, accessMode: .read)
         let entries = try await archive.entries()
+        guard entries.count <= 20_000 else {
+            throw LibraryError.invalidBackup("私密归档条目数量异常")
+        }
+        var totalUncompressed: UInt64 = 0
         var extractedPaths = Set<String>()
         for entry in entries {
             try Task.checkCancellation()
+            if entry.type != .directory {
+                guard entry.uncompressedSize <= 1_500_000_000 else {
+                    throw LibraryError.invalidBackup("私密归档单文件体积异常")
+                }
+                let (nextTotal, overflow) = totalUncompressed.addingReportingOverflow(entry.uncompressedSize)
+                guard !overflow, nextTotal <= 6_000_000_000 else {
+                    throw LibraryError.invalidBackup("私密归档总体积异常")
+                }
+                totalUncompressed = nextTotal
+            }
             let rawPath = entry.path.replacingOccurrences(of: "\\", with: "/")
             let trimmedPath = rawPath.hasSuffix("/") ? String(rawPath.dropLast()) : rawPath
             let components = trimmedPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)

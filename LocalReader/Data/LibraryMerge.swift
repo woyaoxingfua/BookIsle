@@ -234,15 +234,34 @@ extension AppDatabase {
                     let fields = highlight ? "quote, color, note, txt_range_start, txt_range_end, style, created_at, updated_at" :
                         "title, excerpt, created_at"
                     let selected = highlight ? "quote, color, note, txt_range_start + ?, txt_range_end + ?, style, created_at, updated_at" : fields
+                    let copies = try Row.fetchAll(db, sql: "SELECT * FROM \(table) WHERE book_id = ?", arguments: [b.id])
+                    let byDate = Dictionary(grouping: copies) { $0["created_at"] as Double }
                     for row in try Row.fetchAll(db, sql: "SELECT * FROM \(table) WHERE book_id = ?", arguments: [a.id]) {
                         let new = try mapped(row, highlight: highlight)
                         let originalID: String = row["id"]
-                        let newID = "merged-\(b.id)-\(originalID)"
-                        var args: StatementArguments = [newID, b.id, try ReadingLocator.txt(new).encoded()]
+                        // A restored source may have been edited since the previous merge.
+                        // Compare the mapped content, retaining both versions on conflict.
+                        let locator = try ReadingLocator.txt(new).encoded()
+                        let existing = byDate[row["created_at"] as Double] ?? []
+                        let identical = try existing.contains { copy in
+                            let bytes: Data = copy["locator_json"]
+                            guard try ReadingLocator.decode(bytes) == .txt(new) else { return false }
+                            let keys = highlight ? ["quote", "color", "note", "style"] : ["title", "excerpt"]
+                            guard keys.allSatisfy({ (copy[$0] as String?) == (row[$0] as String?) }) else { return false }
+                            if highlight {
+                                for key in ["txt_range_start", "txt_range_end"] {
+                                    let value: Int? = row[key]
+                                    if (copy[key] as Int?) != value.map({ $0 + (header?.shift ?? 0) }) { return false }
+                                }
+                            }
+                            return true
+                        }
+                        if identical { continue }
+                        var args: StatementArguments = [UUID().uuidString, b.id, locator]
                         if highlight { args += [header?.shift ?? 0, header?.shift ?? 0] }
                         args += [originalID, a.id]
                         try db.execute(sql: """
-                            INSERT OR IGNORE INTO \(table) (id, book_id, locator_json, \(fields))
+                            INSERT INTO \(table) (id, book_id, locator_json, \(fields))
                             SELECT ?, ?, ?, \(selected) FROM \(table) WHERE id = ? AND book_id = ?
                             """, arguments: args)
                     }

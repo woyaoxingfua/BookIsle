@@ -236,7 +236,10 @@ struct TXTRulesPanel: View {
                 env.upsertRenderRule(saved, scope: currentScope)
             }
         }
-        .task {
+        .task(id: book.fileName) {
+            sourceText = nil
+            previewResult = nil
+            previewTask?.cancel()
             if !didLoadChapterConfig {
                 didLoadChapterConfig = true
                 chapterConfig = env.txtRules.chapter.clamped()
@@ -292,21 +295,26 @@ struct TXTRulesPanel: View {
     }
 
     private func runPermanentPreview() {
-        do {
-            let result = try env.previewPermanentTXTReplace(
-                book: book,
-                find: quickFind,
-                replace: quickReplace,
-                isRegex: quickRegex
-            )
-            if result.matchCount == 0 {
-                quickNotice = "未在原书中找到匹配内容。"
-                return
+        guard !isRewriting else { return }
+        isRewriting = true
+        let find = quickFind, replace = quickReplace, regex = quickRegex
+        Task {
+            defer { isRewriting = false }
+            do {
+                let result = try await env.previewRewriteInBackground(book: book, find: find, replace: replace, isRegex: regex)
+                guard find == quickFind, replace == quickReplace, regex == quickRegex else {
+                    quickNotice = "内容已改变，请重新预览。"
+                    return
+                }
+                guard result.matchCount > 0 else {
+                    quickNotice = "未在原书中找到匹配内容。"
+                    return
+                }
+                permanentPreview = result
+                showPermanentConfirm = true
+            } catch {
+                quickNotice = "预览失败：\(error.localizedDescription)"
             }
-            permanentPreview = result
-            showPermanentConfirm = true
-        } catch {
-            quickNotice = "预览失败：\(error.localizedDescription)"
         }
     }
 
@@ -397,6 +405,7 @@ struct TXTRulesPanel: View {
             let loaded = try await Task.detached(priority: .userInitiated) {
                 try TXTParser.normalizedText(contentsOf: url)
             }.value
+            guard !Task.isCancelled else { return }
             sourceText = loaded
             loadError = nil
         } catch {

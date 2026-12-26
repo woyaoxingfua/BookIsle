@@ -62,7 +62,7 @@ struct BookTransferExportView: View {
                 Button("暂不分享", role: .cancel) {}
             }
             .sheet(item: $output) { file in
-                ShareSheet(activityItems: [file.url]).onDisappear { file.cleanup() }
+                ShareSheet(activityItems: [file.url], onComplete: { file.cleanup() })
             }
         }
         .interactiveDismissDisabled(busy)

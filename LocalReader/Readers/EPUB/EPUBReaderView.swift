@@ -172,13 +172,27 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         center.jumpHandler = { [weak self] locator in
             self?.jump(to: locator)
         }
+        center.jumpToProgressionHandler = { [weak self] fraction in
+            guard let self, let publication = self.publication else { return }
+            let clamped = min(max(fraction, 0), 1)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case let .success(positions) = await publication.positions(), !positions.isEmpty {
+                    let index = min(max(Int((clamped * Double(max(positions.count - 1, 0))).rounded()), 0), positions.count - 1)
+                    let target = positions[index]
+                    guard self.isNavigatorReady, let navigator = self.navigator else {
+                        self.pendingJumpLocator = target
+                        return
+                    }
+                    _ = await navigator.go(to: target)
+                } else if let idx = ReaderChapterScrubber.currentChapterIndex(in: self.center.toc, progression: clamped),
+                          self.center.toc.indices.contains(idx) {
+                    self.jump(to: self.center.toc[idx].locator)
+                }
+            }
+        }
         center.stepPageHandler = { [weak self] delta in
             guard let self, let navigator = self.navigator, delta != 0 else { return false }
-            if delta > 0 && self.center.progression >= 0.999 {
-                self.center.onReachBookEnd?()
-                return false
-            }
-            if delta < 0 && self.center.progression <= 0.001 { return false }
             Task { @MainActor in
                 let options = NavigatorGoOptions(animated: true)
                 if delta > 0 {
@@ -234,6 +248,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         }
         if previous.chineseConversion != preferences.chineseConversion {
             applyVariantToLoadedWebViews()
+            applyHighlights()
         }
         if let navigator {
             if previous.customFontID != preferences.customFontID,
@@ -362,8 +377,25 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         loadingLabel.isHidden = true
 
         navigator.addObserver(
-            .tap { [weak self] _ in
-                self?.onToggleChrome()
+            .tap { [weak self] event in
+                guard let self, let navigator = self.navigator else { return false }
+                let width = navigator.view.bounds.width
+                let fraction = width > 0 ? event.location.x / width : 0.5
+                switch Self.tapAction(
+                    xFraction: fraction,
+                    preferences: self.preferences,
+                    isFixedLayout: self.isFixedLayout
+                ) {
+                case .previousPage:
+                    _ = await navigator.goBackward(options: NavigatorGoOptions(animated: true))
+                case .nextPage:
+                    let moved = await navigator.goForward(options: NavigatorGoOptions(animated: true))
+                    if !moved {
+                        self.center.onReachBookEnd?()
+                    }
+                case .toggleChrome:
+                    self.onToggleChrome()
+                }
                 return true
             }
         )
@@ -490,6 +522,17 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         return !declaredFontIDs.contains(id)
     }
 
+    nonisolated static func tapAction(
+        xFraction: CGFloat,
+        preferences: ReaderPreferences,
+        isFixedLayout: Bool
+    ) -> ReaderTapAction {
+        if preferences.pageTurnMode == .verticalScroll || isFixedLayout {
+            return .toggleChrome
+        }
+        return ReaderTapZoneResolver.action(xFraction: xFraction, preset: preferences.pageTurnTapPreset)
+    }
+
     nonisolated static func epubFontFamilyName(for face: CustomFontFace) -> String {
         let scalars = face.id.unicodeScalars.map { scalar -> String in
             if scalar.isASCII,
@@ -563,8 +606,16 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         for highlight in center.highlights {
             guard
                 case let .epub(data) = highlight.locator,
-                let locator = try? Locator(jsonData: data)
+                var locator = try? Locator(jsonData: data)
             else { continue }
+            if preferences.chineseConversion != .none {
+                let mode = preferences.chineseConversion
+                locator.text = Locator.Text(
+                    after: locator.text.after.map { ChineseVariantConverter.convert($0, mode: mode) },
+                    before: locator.text.before.map { ChineseVariantConverter.convert($0, mode: mode) },
+                    highlight: locator.text.highlight.map { ChineseVariantConverter.convert($0, mode: mode) }
+                )
+            }
             let style: Decoration.Style = highlight.style == .underline
                 ? .underline(tint: highlight.color.uiColor.withAlphaComponent(0.9))
                 : .highlight(tint: highlight.color.uiColor.withAlphaComponent(0.5))
@@ -754,6 +805,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         // A real change to the scoped stylesheet or font declarations needs a
         // fresh navigator. Reuse the publication and capture the element locator
         // before the old DOM goes away, falling back to the current page.
+        isNavigatorReady = false
         openTask?.cancel()
         openTask = Task { [weak self, weak previous] in
             guard let previous else { return }

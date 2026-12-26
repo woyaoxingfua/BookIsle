@@ -55,6 +55,132 @@ final class Library250Tests: XCTestCase {
         try env.editLibrary { try $0.unarchive(old.id) }
         XCTAssertEqual(env.books.count, 2)
         XCTAssertEqual(env.highlights(for: old.id).count, 1)
+        var changed = try XCTUnwrap(env.highlights(for: old.id).first)
+        changed.note = "补充内容"
+        try env.database.updateHighlight(changed)
+        for pass in 0..<2 {
+            let updated = try await env.scanForMerges()
+            try await env.performMerge(.pair(XCTUnwrap(updated.pairs.first { $0.kind == .update })))
+            XCTAssertEqual(env.highlights(for: newer.id).map(\.note).sorted(), ["摘录", "补充内容"].sorted())
+            XCTAssertEqual(env.bookmarks(for: newer.id).count, 1)
+            if pass == 0 { try env.editLibrary { try $0.unarchive(old.id) } }
+        }
+    }
+
+    func testPrivateRewriteFailureLeavesLiveAndReopenedBookReadable() async throws {
+        let env = try makeEnv()
+        let source = try await add(env, "私密替换", body)
+        let moved = await env.moveBookToPrivate(bookId: source.id)
+        XCTAssertTrue(moved)
+        try env.enterPrivateVault()
+        let book = try XCTUnwrap(env.books.first)
+        let fm = FileManager.default
+        let url = env.paths.privateDatabaseURL
+        let backup = env.paths.root.appendingPathComponent("saved")
+        try fm.moveItem(at: url, to: backup)
+        try fm.createDirectory(at: url, withIntermediateDirectories: false)
+        try Data([1]).write(to: url.appendingPathComponent("block"))
+        let failed = await env.commitPermanentTXTReplace(book: book, find: "夜雨", replace: "清风", isRegex: false)
+        XCTAssertNil(failed)
+        XCTAssertEqual(try env.database.book(id: book.id)?.fileName, book.fileName)
+        try fm.removeItem(at: url)
+        try fm.moveItem(at: backup, to: url)
+        env.lockPrivateVault()
+        try env.enterPrivateVault()
+        let restored = try XCTUnwrap(env.books.first)
+        XCTAssertEqual(try TXTParser.normalizedText(contentsOf: env.readerFileURL(for: restored)), body)
+        let ok = await env.commitPermanentTXTReplace(book: restored, find: "夜雨", replace: "清风", isRegex: false)
+        XCTAssertEqual(ok, 14)
+        env.lockPrivateVault()
+        try env.enterPrivateVault()
+        let changed = try XCTUnwrap(env.books.first)
+        XCTAssertEqual(try TXTParser.normalizedText(contentsOf: env.readerFileURL(for: changed)),
+                       body.replacingOccurrences(of: "夜雨", with: "清风"))
+        env.lockPrivateVault()
+    }
+
+    func testDeletedHighlightRollsBackAndLegacyChapterSurvivesExport() async throws {
+        let env = try makeEnv()
+        let text = body + "\n第二章 晴天\n批注🍃正文\n" + body
+        let book = try await add(env, "划线替换", text)
+        let start = (text as NSString).range(of: "批注").location
+        let chapter = try XCTUnwrap(env.database.chapters(bookId: book.id).last { $0.startUTF16 <= start })
+        XCTAssertGreaterThan(chapter.startUTF16, 0)
+        let fraction = Double(start) / Double(text.utf16.count)
+        let locator = ReadingLocator.txt(TXTLocator(chapterIndex: chapter.index, utf16Offset: start - chapter.startUTF16,
+                                                    progression: fraction))
+        try env.database.addBookmark(Bookmark(bookId: book.id, locator: locator, title: "旧书签"))
+        try env.database.addHighlight(Highlight(bookId: book.id, locator: locator, quote: "批注", note: "原笔记",
+                                               txtRangeStart: start, txtRangeEnd: start + 2))
+        env.queueTXTProgress(bookId: book.id, locator: locator, value: fraction)
+        env.flushTXTProgress()
+        let blocked = await env.commitPermanentTXTReplace(book: book, find: "批注", replace: "", isRegex: false)
+        XCTAssertNil(blocked)
+        XCTAssertEqual(try env.database.book(id: book.id)?.fileHash, book.fileHash)
+        XCTAssertEqual(env.highlights(for: book.id).first?.quote, "批注")
+        let count = await env.commitPermanentTXTReplace(book: book, find: "夜雨", replace: "风", isRegex: false)
+        XCTAssertEqual(count, 28)
+        let current = try XCTUnwrap(env.books.first)
+        let records = try env.database.exportTransferRecords(for: current, progress: true, bookmarks: true, highlights: true)
+        XCTAssertNotNil(records.progress)
+        guard case let .txt(saved)? = records.bookmarks.first?.locator else { return XCTFail() }
+        XCTAssertEqual(saved.currentAbsoluteUTF16, start - 14)
+        XCTAssertEqual(records.highlights.first?.note, "原笔记")
+    }
+
+    func testArchiveBlocksTransferDuringPreviewAndApply() async throws {
+        let env = try makeEnv()
+        let old = try await add(env, "书籍原版", body)
+        _ = try await add(env, "书籍新版", body + "续篇")
+        let loc = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 0, progression: 0, absoluteUTF16: 0))
+        try env.database.addBookmark(Bookmark(bookId: old.id, locator: loc, title: "原版"))
+        let file = try await env.exportSelection([.init(book: old, mode: .dataOnly, progress: false,
+                                                        bookmarks: true, highlights: false, cover: false)])
+        defer { file.cleanup() }
+        let initial = try await env.previewTransfer(file.url)
+        let id = try XCTUnwrap(initial.items.first?.id)
+        let scan = try await env.scanForMerges()
+        try await env.performMerge(.pair(XCTUnwrap(scan.pairs.first { $0.kind == .update })))
+        let result = try await env.applyTransfer(initial, selected: [id], replaceProgress: [])
+        XCTAssertTrue(result.contains("失败 1"), result)
+        let after = try await env.previewTransfer(file.url)
+        XCTAssertTrue(after.items.first?.unavailableReason?.contains("放回书架") == true)
+    }
+
+    func testTransferRecordBudgetAndCardLayout() throws {
+        let mb: Int64 = 1024 * 1024
+        XCTAssertEqual(try BookTransferService.recordBytes(32 * mb, adding: 32 * mb), 64 * mb)
+        XCTAssertThrowsError(try BookTransferService.recordBytes(64 * mb, adding: 1))
+        let long = try XCTUnwrap(QuoteCardRenderer.renderCard(quote: String(repeating: "长句\n", count: 40),
+            note: String(repeating: "笔记\n", count: 30), bookTitle: String(repeating: "长书名", count: 40), author: "作者"))
+        XCTAssertGreaterThan(long.size.height, 4600)
+        XCTAssertNil(QuoteCardRenderer.renderCard(quote: String(repeating: "长句\n", count: 400),
+                                                  note: nil, bookTitle: "书名", author: "作者"))
+    }
+
+    func testReadingSlicesAcrossMidnightAndPause() throws {
+        let env = try makeEnv()
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let midnight = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 25)))
+        var timer = ActiveReadingTimer()
+        timer.startOrResume(at: midnight.addingTimeInterval(-120))
+        timer.pause(at: midnight.addingTimeInterval(60))
+        timer.startOrResume(at: midnight.addingTimeInterval(7200))
+        let end = midnight.addingTimeInterval(7260)
+        let duration = timer.finish(at: end)
+        for isPrivate in [false, true] {
+            env.recordReadingSession(bookId: "test", durationSeconds: duration, units: 7, completed: false,
+                                     date: end, calendar: cal, privateBook: isPrivate, active: timer.activeIntervals)
+        }
+        let stats = env.fetchReadingStats(now: end, calendar: cal)
+        XCTAssertEqual(stats.todayDurationSeconds, 240)
+        XCTAssertEqual(stats.totalDurationSeconds, 480)
+        XCTAssertEqual(stats.totalUnits, 14)
+        XCTAssertEqual(stats.hourlyDurationSeconds[23], 120)
+        XCTAssertEqual(stats.hourlyDurationSeconds[0], 60)
+        XCTAssertEqual(stats.hourlyDurationSeconds[2], 60)
+        XCTAssertEqual(stats.hourlyDurationSeconds[1] ?? 0, 0)
     }
 
     func testDuplicateDifferentEncodingAndStalePreview() async throws {
@@ -146,11 +272,28 @@ final class Library250Tests: XCTestCase {
         XCTAssertTrue(VaultAutoLockPolicy.shouldLock(backgroundedAt: t, now: t - 1, timeout: 30))
     }
 
-    func testTapCurlDrawsIntermediateFramesInBothDirections() async throws {
+    func testScrollCheckpointCannotOvertakeExitSave() async throws {
         let env = try makeEnv()
-        let book = try await add(env, "卷页", String(repeating: body, count: 15))
+        let book = try await add(env, "后台进度", body)
+        let first = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 10, progression: 0.1, absoluteUTF16: 10))
+        let final = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 50, progression: 0.5, absoluteUTF16: 50))
+        env.database.checkpointTXTScroll(bookId: book.id, locator: first, progression: 0.1)
+        XCTAssertEqual(try env.database.loadProgress(bookId: book.id)?.locator, first)
+        for _ in 0..<15 { env.database.checkpointTXTScroll(bookId: book.id, locator: first, progression: 0.1) }
+        env.queueTXTProgress(bookId: book.id, locator: final, value: 0.5)
+        env.flushTXTProgress()
+        XCTAssertEqual(try env.database.loadProgress(bookId: book.id)?.locator, final)
+        XCTAssertEqual(env.books.first?.progression, 0.5)
+    }
+
+    func testLongPressAndAutoScrollSelectionGuard() async throws {
+        XCTAssertTrue(TXTPageTap.isShortTap(duration: 0.08, hasSelection: false))
+        XCTAssertFalse(TXTPageTap.isShortTap(duration: 0.6, hasSelection: false))
+        XCTAssertFalse(TXTPageTap.isShortTap(duration: 0.08, hasSelection: true))
+        let env = try makeEnv()
+        let book = try await add(env, "选字", String(repeating: body, count: 25))
         var prefs = ReaderPreferences()
-        prefs.pageTurnMode = .pageCurl
+        prefs.pageTurnMode = .verticalScroll
         let center = ReaderCommandCenter()
         let vc = try TXTReaderViewController(fileURL: env.readerFileURL(for: book), chapters: [],
             initialLocator: nil, preferences: prefs, center: center,
@@ -160,17 +303,105 @@ final class Library250Tests: XCTestCase {
         window.makeKeyAndVisible()
         defer { window.isHidden = true }
         vc.view.layoutIfNeeded()
+        for _ in 0..<100 where vc.debugVerticalText.isEmpty { try await Task.sleep(for: .milliseconds(30)) }
+        let scroll = try XCTUnwrap(vc.view.subviews.compactMap { $0 as? UITextView }.first { !$0.isHidden })
+        let start = scroll.contentOffset.y
+        for _ in 0..<120 { XCTAssertTrue(center.smoothScroll(by: 0.1)) }
+        XCTAssertEqual(scroll.contentOffset.y - start, 12, accuracy: 0.5)
+        scroll.selectedRange = NSRange(location: 13, length: 1)
+        let y = scroll.contentOffset.y
+        XCTAssertFalse(center.smoothScroll(by: 1))
+        XCTAssertFalse(center.stepPage(by: 1))
+        XCTAssertEqual(scroll.contentOffset.y, y)
+        XCTAssertEqual(scroll.selectedRange.length, 1)
+    }
+
+    func testShelfPrivateThumbnailReuseAndInvalidation() async throws {
+        let env = try makeEnv()
+        let book = try await add(env, "Cover", body)
+        let store = try PrivateVaultStore(paths: env.paths, key: SymmetricKey(size: .bits256))
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 60, height: 90)).image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 60, height: 90))
+        }
+        let path = try store.writeEncryptedCover(data: XCTUnwrap(image.jpegData(compressionQuality: 0.9)))
+        let cache = ShelfCoverCache(store: store)
+        let key = ShelfCoverCache.Key(path: path, url: nil, recipe: nil, title: book.title,
+                                      author: book.author, night: false, scope: cache.id)
+        let first = await cache.load(key, book: book)
+        XCTAssertNotNil(first)
+        let second = await cache.load(key, book: book)
+        XCTAssertTrue(first === second)
+        cache.invalidate()
+        let stale = await cache.load(key, book: book)
+        XCTAssertNil(stale)
+    }
+
+    func testCurlReleaseAndRollback() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        for forward in [true, false] {
+            for target: CGFloat in [0, 1] {
+                let view = TXTPageCurlTransitionView(frame: window.bounds, underView: nil,
+                    frontView: UIView(), backView: UIView(), forward: forward, paperBackColor: .white, isDark: false)
+                window.rootViewController?.view.addSubview(view)
+                view.applyProgress(0.4)
+                let start = CACurrentMediaTime()
+                var completions = 0
+                view.animate(to: target, duration: 0.15) { completions += 1 }
+                for _ in 0..<100 where completions == 0 { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertGreaterThan(CACurrentMediaTime() - start, 0.12)
+                XCTAssertEqual(completions, 1)
+                XCTAssertEqual(view.progress, target, accuracy: 0.01)
+                view.cancel()
+            }
+        }
+    }
+
+    func testTapCurlDrawsIntermediateFramesInBothDirections() async throws {
+        let env = try makeEnv()
+        let book = try await add(env, "卷页", String(repeating: body, count: 15))
+        var prefs = ReaderPreferences()
+        prefs.pageTurnMode = .pageCurl
+        let center = ReaderCommandCenter()
+        let vc = try TXTReaderViewController(fileURL: env.readerFileURL(for: book), chapters: [],
+            initialLocator: nil, preferences: prefs, center: center,
+            onProgress: { _, _, _, _ in }, onSelection: { _ in }, onToggleChrome: {})
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        vc.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(150))
         let original = vc.debugVisibleOriginalOffset
         for delta in [1, -1] {
+            let start = CACurrentMediaTime()
             XCTAssertTrue(center.stepPage(by: delta))
             let view = try XCTUnwrap(vc.debugPageContainerView.subviews.compactMap { $0 as? TXTPageCurlTransitionView }.first)
+            let setup = CACurrentMediaTime() - start
             var frames = Set<CGFloat>()
             for _ in 0..<100 {
                 try await Task.sleep(for: .milliseconds(10))
                 if view.superview == nil { break }
                 if view.progress > 0 && view.progress < 1 { frames.insert(view.progress) }
             }
+            print("Curl delta=\(delta) setup_ms=\(setup * 1000) sampled_positions=\(frames.count) total_ms=\((CACurrentMediaTime() - start) * 1000)")
             XCTAssertGreaterThan(frames.count, 1)
             XCTAssertNil(view.superview)
         }

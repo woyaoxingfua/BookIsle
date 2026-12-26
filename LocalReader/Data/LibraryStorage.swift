@@ -142,6 +142,7 @@ enum LibraryCleanup {
         "old-files-",
         "old-fonts-",
         "old-rules-",
+        "old-themes-",
         "purelibro-import-",
         "import-",
         "batch-"

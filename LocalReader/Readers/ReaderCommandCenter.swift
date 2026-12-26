@@ -54,12 +54,18 @@ final class ReaderCommandCenter: ObservableObject {
     var currentTXTAbsoluteRangeUTF16: Range<Int>?
 
     var jumpHandler: ((ReadingLocator) -> Void)?
+    var jumpToProgressionHandler: ((Double) -> Void)?
     var stepPageHandler: ((Int) -> Bool)?
     var smoothScrollHandler: ((CGFloat) -> Bool)?
     var onReachBookEnd: (() -> Void)?
 
     func jump(to locator: ReadingLocator) {
         jumpHandler?(locator)
+    }
+
+    func jump(toProgression progression: Double) {
+        let clamped = min(max(progression, 0), 1)
+        jumpToProgressionHandler?(clamped)
     }
 
     @discardableResult

@@ -470,9 +470,18 @@ final class AppDatabase: @unchecked Sendable {
         segments: [SearchSegment],
         txtIndex: TXTBlockIndex?,
         newLocator: ReadingLocator?,
-        newProgression: Double
+        newProgression: Double,
+        newText: String? = nil,
+        offsetMap: ((Int) -> Int)? = nil
     ) throws {
         try dbQueue.write { db in
+            // 旧版书签/划线可能没有 absoluteUTF16，必须在覆盖章节表之前读取旧章节起点来还原旧绝对偏移。
+            var oldChapterStarts: [Int: Int] = [:]
+            for row in try Row.fetchAll(db, sql: "SELECT chapter_index, start_utf16 FROM chapters WHERE book_id = ?", arguments: [bookId]) {
+                let idx: Int = row["chapter_index"]
+                let start: Int = row["start_utf16"]
+                oldChapterStarts[idx] = start
+            }
             let indexBlob: Data? = try txtIndex.map { try JSONEncoder().encode($0) }
             try db.execute(
                 sql: """
@@ -505,6 +514,63 @@ final class AppDatabase: @unchecked Sendable {
                 for (index, segment) in segments.enumerated() {
                     let locatorData = try encoder.encode(segment.locator)
                     try segStmt.execute(arguments: [bookId, index, segment.title, segment.text, locatorData])
+                }
+            }
+            if let offsetMap, let newText {
+                let newNS = newText as NSString
+                let totalLen = max(newNS.length, 1)
+                func relocatedLocator(oldAbsolute: Int) -> ReadingLocator {
+                    var clamped = min(max(offsetMap(oldAbsolute), 0), totalLen - 1)
+                    if clamped > 0, (0xDC00...0xDFFF).contains(newNS.character(at: clamped)) { clamped -= 1 }
+                    let ch = chapters.last(where: { $0.startUTF16 <= clamped }) ?? chapters.first
+                    let chIdx = ch?.index ?? 0
+                    let chOffset = max(0, clamped - (ch?.startUTF16 ?? 0))
+                    let prog = Double(clamped) / Double(totalLen)
+                    return .txt(TXTLocator(
+                        chapterIndex: chIdx,
+                        utf16Offset: chOffset,
+                        progression: prog,
+                        absoluteUTF16: clamped
+                    ))
+                }
+                let bmRows = try Row.fetchAll(db, sql: "SELECT id, locator_json FROM bookmarks WHERE book_id = ?", arguments: [bookId])
+                for row in bmRows {
+                    guard let id: String = row["id"],
+                          let data: Data = row["locator_json"],
+                          let loc = try? ReadingLocator.decode(data),
+                          case let .txt(txtLoc) = loc else { continue }
+                    let oldAbs = txtLoc.currentAbsoluteUTF16 ?? {
+                        if let start = oldChapterStarts[txtLoc.chapterIndex] {
+                            return start + txtLoc.utf16Offset
+                        }
+                        return Int((txtLoc.progression * Double(totalLen)).rounded())
+                    }()
+                    let updatedData = try relocatedLocator(oldAbsolute: oldAbs).encoded()
+                    try db.execute(sql: "UPDATE bookmarks SET locator_json = ? WHERE id = ?", arguments: [updatedData, id])
+                }
+                let hlRows = try Row.fetchAll(db, sql: "SELECT id, locator_json, txt_range_start, txt_range_end, quote FROM highlights WHERE book_id = ?", arguments: [bookId])
+                for row in hlRows {
+                    guard let id: String = row["id"],
+                          let data: Data = row["locator_json"],
+                          let loc = try? ReadingLocator.decode(data),
+                          case let .txt(txtLoc) = loc else { continue }
+                    let legacyAbs: Int = txtLoc.currentAbsoluteUTF16
+                        ?? (oldChapterStarts[txtLoc.chapterIndex].map { $0 + txtLoc.utf16Offset } ?? 0)
+                    let oldStart: Int = (row["txt_range_start"] as Int?) ?? legacyAbs
+                    let quote: String = row["quote"]
+                    let oldEnd: Int = (row["txt_range_end"] as Int?) ?? (oldStart + quote.utf16.count)
+                    let mappedStart = offsetMap(oldStart), mappedEnd = offsetMap(oldEnd)
+                    guard mappedStart >= 0, mappedStart < mappedEnd, mappedEnd <= newNS.length,
+                          !(0xDC00...0xDFFF).contains(newNS.character(at: mappedStart)),
+                          mappedEnd == newNS.length || !(0xDC00...0xDFFF).contains(newNS.character(at: mappedEnd)) else {
+                        throw LibraryError.importFailed("替换会删除整条划线或截断字符，已取消。请先调整划线或替换范围。")
+                    }
+                    let newQuote = newNS.substring(with: NSRange(location: mappedStart, length: mappedEnd - mappedStart))
+                    let updatedData = try relocatedLocator(oldAbsolute: oldStart).encoded()
+                    try db.execute(
+                        sql: "UPDATE highlights SET locator_json = ?, txt_range_start = ?, txt_range_end = ?, quote = ? WHERE id = ?",
+                        arguments: [updatedData, mappedStart, mappedEnd, newQuote, id]
+                    )
                 }
             }
             if let newLocator {
@@ -548,32 +614,52 @@ final class AppDatabase: @unchecked Sendable {
         let locatorData = try JSONEncoder().encode(locator)
         let now = Date().timeIntervalSince1970
         try dbQueue.write { db in
+            try Self.writeProgress(db, bookId: bookId, data: locatorData, value: clamped,
+                                   locator: locator, now: now, markOpened: markOpened)
+        }
+    }
+
+    // Enqueue on the same serial writer as the final synchronous save. No detached
+    // task can arrive after the exit save and restore an older position.
+    func checkpointTXTScroll(bookId: String, locator: ReadingLocator, progression: Double) {
+        let now = Date().timeIntervalSince1970
+        dbQueue.asyncWrite({ db in
+            try Self.writeProgress(db, bookId: bookId, data: JSONEncoder().encode(locator),
+                                   value: min(max(progression, 0), 1), locator: locator,
+                                   now: now, markOpened: false)
+        }, completion: { _, _ in
+            // The pending position remains available for the next explicit flush.
+        })
+    }
+
+    private static func writeProgress(_ db: Database, bookId: String, data locatorData: Data,
+                                      value clamped: Double, locator: ReadingLocator,
+                                      now: Double, markOpened: Bool) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO reading_progress(book_id, locator_json, progression, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(book_id) DO UPDATE SET
+                locator_json = excluded.locator_json,
+                progression = excluded.progression,
+                updated_at = excluded.updated_at
+            """,
+            arguments: [bookId, locatorData, clamped, now]
+        )
+        if clamped == 1, case .txt = locator {
+            try db.execute(sql: "UPDATE books SET txt_append_start_utf16 = NULL WHERE id = ? AND txt_append_start_utf16 IS NOT NULL",
+                           arguments: [bookId])
+        }
+        if markOpened {
             try db.execute(
-                sql: """
-                INSERT INTO reading_progress(book_id, locator_json, progression, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(book_id) DO UPDATE SET
-                    locator_json = excluded.locator_json,
-                    progression = excluded.progression,
-                    updated_at = excluded.updated_at
-                """,
-                arguments: [bookId, locatorData, clamped, now]
+                sql: "UPDATE books SET progression = ?, last_opened_at = ? WHERE id = ?",
+                arguments: [clamped, now, bookId]
             )
-            if clamped == 1, case .txt = locator {
-                try db.execute(sql: "UPDATE books SET txt_append_start_utf16 = NULL WHERE id = ? AND txt_append_start_utf16 IS NOT NULL",
-                               arguments: [bookId])
-            }
-            if markOpened {
-                try db.execute(
-                    sql: "UPDATE books SET progression = ?, last_opened_at = ? WHERE id = ?",
-                    arguments: [clamped, now, bookId]
-                )
-            } else {
-                try db.execute(
-                    sql: "UPDATE books SET progression = ? WHERE id = ?",
-                    arguments: [clamped, bookId]
-                )
-            }
+        } else {
+            try db.execute(
+                sql: "UPDATE books SET progression = ? WHERE id = ?",
+                arguments: [clamped, bookId]
+            )
         }
     }
 
@@ -1404,26 +1490,26 @@ final class AppDatabase: @unchecked Sendable {
         units: Int,
         completed: Bool,
         date: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        active: [DateInterval] = []
     ) throws {
         let duration = max(0, durationSeconds)
         let unitCount = max(0, units)
         guard duration > 0 || unitCount > 0 || completed else { return }
-        let day = ReadingStatsClock.dayKey(for: date, calendar: calendar)
+        let slices = ReadingStatsClock.slices(ending: date, duration: duration, units: unitCount, active: active, calendar: calendar)
         let endedAt = date.timeIntervalSince1970
-        let startedAt = endedAt - duration
+        let session = UUID().uuidString
         try dbQueue.write { db in
-            try db.execute(
-                sql: """
-                INSERT INTO reading_sessions
-                (id, book_id, day, started_at, ended_at, duration_seconds, units, completed)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                arguments: [
-                    UUID().uuidString, bookId, day, startedAt, endedAt, duration,
-                    unitCount, completed ? 1 : 0,
-                ]
-            )
+            for (i, slice) in slices.enumerated() {
+                let day = ReadingStatsClock.dayKey(for: slice.start, calendar: calendar)
+                let id = i == 0 ? session : "\(session)/\(i)"
+                try db.execute(sql: """
+                    INSERT INTO reading_sessions
+                    (id, book_id, day, started_at, ended_at, duration_seconds, units, completed)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """, arguments: [id, bookId, day, slice.start.timeIntervalSince1970, slice.end.timeIntervalSince1970,
+                                     slice.seconds, slice.units, completed && i == slices.count - 1 ? 1 : 0])
+            }
             if completed {
                 let row = try Row.fetchOne(
                     db,
@@ -1448,25 +1534,26 @@ final class AppDatabase: @unchecked Sendable {
         units: Int,
         completedCount: Int,
         date: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        active: [DateInterval] = []
     ) throws {
         let duration = max(0, durationSeconds)
         let unitCount = max(0, units)
         let completions = max(0, completedCount)
         guard duration > 0 || unitCount > 0 || completions > 0 else { return }
-        let day = ReadingStatsClock.dayKey(for: date, calendar: calendar)
+        let slices = ReadingStatsClock.slices(ending: date, duration: duration, units: unitCount, active: active, calendar: calendar)
         try dbQueue.write { db in
-            try db.execute(
-                sql: """
-                INSERT INTO reading_private_daily(day, duration_seconds, units, completions)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(day) DO UPDATE SET
-                    duration_seconds = duration_seconds + excluded.duration_seconds,
-                    units = units + excluded.units,
-                    completions = completions + excluded.completions
-                """,
-                arguments: [day, duration, unitCount, completions]
-            )
+            for (i, slice) in slices.enumerated() {
+                let day = ReadingStatsClock.dayKey(for: slice.start, calendar: calendar)
+                try db.execute(sql: """
+                    INSERT INTO reading_private_daily(day, duration_seconds, units, completions)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(day) DO UPDATE SET
+                        duration_seconds = duration_seconds + excluded.duration_seconds,
+                        units = units + excluded.units,
+                        completions = completions + excluded.completions
+                    """, arguments: [day, slice.seconds, slice.units, i == slices.count - 1 ? completions : 0])
+            }
         }
     }
 
@@ -1528,7 +1615,7 @@ final class AppDatabase: @unchecked Sendable {
                 db,
                 sql: """
                 SELECT s.book_id, b.title, b.format, b.progression,
-                       SUM(s.duration_seconds) AS seconds, COUNT(*) AS sessions
+                       SUM(s.duration_seconds) AS seconds, COUNT(DISTINCT substr(s.id, 1, 36)) AS sessions
                 FROM reading_sessions s
                 JOIN books b ON b.id = s.book_id
                 WHERE s.book_id != ''
@@ -1590,7 +1677,7 @@ final class AppDatabase: @unchecked Sendable {
                 db,
                 sql: """
                 SELECT s.book_id, b.title, b.format,
-                       SUM(s.duration_seconds) AS seconds, COUNT(*) AS sessions
+                       SUM(s.duration_seconds) AS seconds, COUNT(DISTINCT substr(s.id, 1, 36)) AS sessions
                 FROM reading_sessions s
                 JOIN books b ON b.id = s.book_id
                 WHERE s.day = ? AND s.book_id != ''

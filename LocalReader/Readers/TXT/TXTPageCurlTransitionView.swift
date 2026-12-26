@@ -35,21 +35,13 @@ final class TXTPageCurlTransitionView: UIView {
     private let backShadingView = UIView()
     private let backShadingLayer = CAGradientLayer()
 
-    private var link: CADisplayLink?
-    private(set) var progress: CGFloat = 0
-    private var startProgress: CGFloat = 0
-    private var endProgress: CGFloat = 0
-    private var startTime: CFTimeInterval?
-    private var duration: TimeInterval = 0
-    private var finished: (() -> Void)?
-
-    private final class Tick: NSObject {
-        weak var view: TXTPageCurlTransitionView?
-        @objc func next(_ link: CADisplayLink) {
-            guard let view else { link.invalidate(); return }
-            view.advance(link.targetTimestamp)
-        }
+    private var modelProgress: CGFloat = 0
+    var progress: CGFloat {
+        guard let clip = frontClipView.layer.presentation(), bounds.width > 1 else { return modelProgress }
+        let fraction = clip.bounds.width / bounds.width
+        return forward ? 1 - fraction : fraction
     }
+    private var animationID = 0
     private var isCancelled = false
 
     init(
@@ -77,12 +69,6 @@ final class TXTPageCurlTransitionView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
-    }
-
-    deinit {
-        link?.invalidate()
-        link = nil
-        finished = nil
     }
 
     private func setupHierarchy(paperBackColor: UIColor) {
@@ -161,7 +147,7 @@ final class TXTPageCurlTransitionView: UIView {
         let h = bounds.height
         guard w > 1, h > 1 else { return }
 
-        self.progress = min(1, max(0, progress))
+        modelProgress = min(1, max(0, progress))
         let metrics = Self.layoutMetrics(width: w, progress: progress, forward: forward)
         let foldX = metrics.foldX
         let backW = metrics.backWidth
@@ -204,39 +190,53 @@ final class TXTPageCurlTransitionView: UIView {
         completion: @escaping () -> Void
     ) {
         guard !isCancelled else { return }
-        link?.invalidate()
-        startProgress = progress
-        endProgress = targetProgress
-        self.duration = max(0.06, duration)
-        startTime = nil
-        finished = completion
-        let proxy = Tick()
-        proxy.view = self
-        let display = CADisplayLink(target: proxy, selector: #selector(Tick.next(_:)))
-        link = display
-        display.add(to: .main, forMode: .common)
-    }
-
-    private func advance(_ timestamp: CFTimeInterval) {
-        guard !isCancelled else { return }
-        if startTime == nil { startTime = timestamp }
-        let t = CGFloat(min(1, max(0, (timestamp - (startTime ?? timestamp)) / duration)))
-        let eased = t * (1.6 - 0.6 * t)
-        applyProgress(startProgress + (endProgress - startProgress) * eased)
-        guard t >= 1 else { return }
-        link?.invalidate()
-        link = nil
-        let completion = finished
-        finished = nil
-        completion?()
+        // Keep interactive dragging direct. Submit the release trajectory once.
+        animationID += 1
+        let id = animationID
+        let start = modelProgress
+        let duration = max(0.06, duration)
+        let steps = max(8, Int(ceil(duration * 120)))
+        let width = bounds.width
+        let samples = (0...steps).map { index -> LayoutMetrics in
+            let t = CGFloat(index) / CGFloat(steps)
+            let p = start + (targetProgress - start) * t * (1.6 - 0.6 * t)
+            return Self.layoutMetrics(width: width, progress: p, forward: forward)
+        }
+        func add(_ layer: CALayer, _ key: String, _ value: (LayoutMetrics) -> CGFloat) {
+            let animation = CAKeyframeAnimation(keyPath: key)
+            animation.values = samples.map { NSNumber(value: Double(value($0))) }
+            animation.duration = duration
+            animation.calculationMode = .linear
+            layer.add(animation, forKey: "curl." + key)
+        }
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            guard let self, !self.isCancelled, self.animationID == id else { return }
+            completion()
+        }
+        applyProgress(targetProgress)
+        add(frontClipView.layer, "bounds.size.width") { $0.foldX }
+        add(frontClipView.layer, "position.x") { $0.foldX / 2 }
+        add(castShadowView.layer, "position.x") { $0.foldX + 14 }
+        add(leftEdgeShadowView.layer, "position.x") { $0.backMinX - 7 }
+        for layer in [castShadowView.layer, leftEdgeShadowView.layer] {
+            add(layer, "opacity") { min(1, min($0.foldX, width - $0.foldX) / 40) }
+        }
+        add(backContainerView.layer, "position.x") { $0.backMinX + $0.backWidth / 2 }
+        add(backContainerView.layer, "opacity") { $0.backWidth > 0.5 ? 1 : 0 }
+        add(backView.layer, "position.x") { $0.backWidth + $0.foldX - width / 2 }
+        for layer in [backContainerView.layer, backFillView.layer, backShadingView.layer, backShadingLayer] {
+            add(layer, "bounds.size.width") { $0.backWidth }
+            if layer !== backContainerView.layer {
+                add(layer, "position.x") { $0.backWidth / 2 }
+            }
+        }
+        CATransaction.commit()
     }
 
     func cancel() {
         guard !isCancelled else { return }
         isCancelled = true
-        link?.invalidate()
-        link = nil
-        finished = nil
         removeFromSuperview()
     }
 }

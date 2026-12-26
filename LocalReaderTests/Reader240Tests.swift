@@ -36,15 +36,15 @@ final class Reader240Tests: XCTestCase {
         XCTAssertEqual(PDFColumnStepper.step(currentQuadrant: 0, delta: -1).pageDelta, -1)
     }
 
-    func testQuoteCardRendererProducesValidImagesAcrossStyles() {
+    func testQuoteCardRendererProducesValidImagesAcrossStyles() throws {
         for style in QuoteCardStyle.allCases {
-            let image = QuoteCardRenderer.renderCard(
+            let image = try XCTUnwrap(QuoteCardRenderer.renderCard(
                 quote: "阅读是在别人的思想里走一遭，再带着自己的光走出来。",
                 note: "很好的摘录",
                 bookTitle: "测试之书",
                 author: "某作者",
                 style: style
-            )
+            ))
             XCTAssertEqual(image.size.width, QuoteCardRenderer.cardWidth, accuracy: 0.5)
             XCTAssertGreaterThanOrEqual(image.size.height, 1080)
         }

@@ -35,8 +35,6 @@ struct SettingsView: View {
     @State private var showPureLibroFolderPicker = false
     @State private var showPureLibroZipPicker = false
     @State private var isScanningPureLibro = false
-    @State private var pendingRestoreURL: URL?
-    @State private var pendingRestoreNeedsPassphrase = false
     @State private var restorePassphrase = ""
     @State private var showRestoreConfirm = false
     @State private var activeSheet: SettingsSheet?
@@ -48,7 +46,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                if env.isPrivateMode, pendingRestoreNeedsPassphrase, pendingRestoreURL != nil {
+                if env.isPrivateMode, env.pendingVaultRestoreNeedsPassphrase, env.pendingVaultRestoreURL != nil {
                     Section {
                         SecureField("输入私密库备份独立口令", text: $restorePassphrase)
                             .accessibilityIdentifier("settings-restore-private-passphrase")
@@ -61,8 +59,8 @@ struct SettingsView: View {
                         }
                         .disabled(env.isLibraryBusy || restorePassphrase.isEmpty)
                         Button("取消", role: .cancel) {
-                            pendingRestoreURL = nil
-                            pendingRestoreNeedsPassphrase = false
+                            env.pendingVaultRestoreURL = nil
+                            env.pendingVaultRestoreNeedsPassphrase = false
                             restorePassphrase = ""
                         }
                     } header: {
@@ -309,12 +307,12 @@ struct SettingsView: View {
                 "确认替换书库",
                 isPresented: $showRestoreConfirm,
                 titleVisibility: .visible,
-                presenting: pendingRestoreURL
+                presenting: env.pendingVaultRestoreURL
             ) { url in
                 Button("替换并恢复", role: .destructive) {
-                    let passphrase = pendingRestoreNeedsPassphrase ? restorePassphrase : nil
-                    pendingRestoreURL = nil
-                    pendingRestoreNeedsPassphrase = false
+                    let passphrase = env.pendingVaultRestoreNeedsPassphrase ? restorePassphrase : nil
+                    env.pendingVaultRestoreURL = nil
+                    env.pendingVaultRestoreNeedsPassphrase = false
                     restorePassphrase = ""
                     Task {
                         let restored = await env.restoreBackup(
@@ -327,29 +325,33 @@ struct SettingsView: View {
                     }
                 }
                 Button("取消", role: .cancel) {
-                    pendingRestoreURL = nil
-                    pendingRestoreNeedsPassphrase = false
+                    env.pendingVaultRestoreURL = nil
+                    env.pendingVaultRestoreNeedsPassphrase = false
                     restorePassphrase = ""
                 }
             } message: { url in
                 if url.pathExtension.lowercased() == "lrvault" {
                     Text("只替换私密库，普通书库保持不变。")
-                } else if pendingRestoreNeedsPassphrase {
+                } else if env.pendingVaultRestoreNeedsPassphrase {
                     Text("普通书库和私密库都会被替换，包括进度、书签和笔记。")
                 } else {
                     Text("将替换当前书架、阅读进度、书签和笔记。")
                 }
             }
             .sheet(item: $activeSheet, onDismiss: {
-                if !env.isPrivateMode && pendingRestoreNeedsPassphrase {
-                    pendingRestoreNeedsPassphrase = false
-                    pendingRestoreURL = nil
+                if !env.isPrivateMode && env.pendingVaultRestoreNeedsPassphrase {
+                    env.pendingVaultRestoreNeedsPassphrase = false
+                    env.pendingVaultRestoreURL = nil
                 }
             }) { sheet in
                 switch sheet {
                 case let .share(url):
-                    ShareSheet(activityItems: [url])
-                        .presentationDetents([.medium, .large])
+                    ShareSheet(activityItems: [url], onComplete: {
+                        if url.standardizedFileURL.pathComponents.contains("LocalReaderExports") {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                    })
+                    .presentationDetents([.medium, .large])
                 case .authorizeRestore:
                     VaultGateSheet(title: "验证身份以恢复备份") {
                         do {
@@ -408,8 +410,8 @@ struct SettingsView: View {
     private func inspect(_ url: URL) async {
         guard !env.isLibraryBusy else { return }
         let origin = env.vaultSessionID
-        pendingRestoreURL = nil
-        pendingRestoreNeedsPassphrase = false
+        env.pendingVaultRestoreURL = nil
+        env.pendingVaultRestoreNeedsPassphrase = false
         restorePassphrase = ""
         do {
             let protected: Bool
@@ -428,8 +430,8 @@ struct SettingsView: View {
                 localMessage = "请回到普通书架恢复这个备份。"
                 return
             }
-            pendingRestoreURL = url
-            pendingRestoreNeedsPassphrase = protected
+            env.pendingVaultRestoreURL = url
+            env.pendingVaultRestoreNeedsPassphrase = protected
             if protected {
                 if !env.isPrivateMode { activeSheet = .authorizeRestore }
             } else {
@@ -579,9 +581,15 @@ struct SharePayload: Identifiable {
 
 struct ShareSheet: UIViewControllerRepresentable {
     let activityItems: [Any]
+    /// 系统分享流程真正结束（含取消、AirDrop/存储到“文件”等异步拷贝完成）后回调。
+    var onComplete: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
+        if let onComplete {
+            controller.completionWithItemsHandler = { _, _, _, _ in onComplete() }
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}

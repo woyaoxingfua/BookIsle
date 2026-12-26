@@ -261,7 +261,11 @@ private struct TXTAppendRevision {
             """)
         for (index, segment) in parsed.segments.enumerated() {
             try Task.checkCancellation()
-            let anchor = try rebase(destination.resolve(segment.locator), failure: .invalidChapters)
+            // parsed.segments 已经位于新文件坐标系中，不可再经 rebase() 叠加 header.shift。
+            guard case .verified(let offset, _) = destination.resolve(segment.locator),
+                  let anchor = destination.locator(at: offset) else {
+                throw TXTAppendDatabaseError.invalidChapters
+            }
             let data = try ReadingLocator.txt(anchor).encoded()
             try insertSQL.execute(arguments: [book.id, index, segment.title, segment.text, data])
         }

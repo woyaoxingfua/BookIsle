@@ -62,7 +62,9 @@ enum QuoteCardRenderer {
         bookTitle: String,
         author: String,
         style: QuoteCardStyle = .paper
-    ) -> UIImage {
+    ) -> UIImage? {
+        // Bound both layout cost and the final opaque RGBA bitmap (~34 MiB).
+        guard [quote, note ?? "", bookTitle, author].allSatisfy({ $0.utf16.count <= 32_768 }) else { return nil }
         let horizontalInset: CGFloat = 96
         let contentWidth = cardWidth - horizontalInset * 2
         let quoteText = quote.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -96,13 +98,13 @@ enum QuoteCardRenderer {
 
         let quoteAttr = NSAttributedString(string: quoteText, attributes: quoteAttrs)
         let quoteRect = quoteAttr.boundingRect(
-            with: CGSize(width: contentWidth, height: 3200),
+            with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             context: nil
         )
         let noteAttr = noteText.isEmpty ? nil : NSAttributedString(string: "批注：\(noteText)", attributes: noteAttrs)
         let noteRect = noteAttr?.boundingRect(
-            with: CGSize(width: contentWidth - 24, height: 1200),
+            with: CGSize(width: contentWidth - 24, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             context: nil
         ) ?? .zero
@@ -110,11 +112,18 @@ enum QuoteCardRenderer {
         let topPadding: CGFloat = 112
         let quoteMarkHeight: CGFloat = 86
         let noteSectionHeight = noteAttr == nil ? 0 : (ceil(noteRect.height) + 46)
-        let dividerAndFooter: CGFloat = 210
+        let metaLine = authorText.isEmpty ? "《\(titleText)》" : "《\(titleText)》 · \(authorText)"
+        let meta = NSAttributedString(string: metaLine, attributes: metaAttrs)
+        let metaHeight = max(48, ceil(meta.boundingRect(
+            with: CGSize(width: contentWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil
+        ).height) + 4)
+        let dividerAndFooter: CGFloat = 162 + metaHeight
         let totalHeight = max(
             1080,
             ceil(topPadding + quoteMarkHeight + quoteRect.height + noteSectionHeight + dividerAndFooter)
         )
+        guard totalHeight <= 8192 else { return nil }
         let size = CGSize(width: cardWidth, height: totalHeight)
 
         let format = UIGraphicsImageRendererFormat()
@@ -157,19 +166,18 @@ enum QuoteCardRenderer {
                 )
             }
 
-            let footerY = totalHeight - 170
+            let footerY = totalHeight - 122 - metaHeight
             cg.setStrokeColor(style.textColor.withAlphaComponent(0.16).cgColor)
             cg.setLineWidth(2)
             cg.move(to: CGPoint(x: horizontalInset, y: footerY))
             cg.addLine(to: CGPoint(x: horizontalInset + 96, y: footerY))
             cg.strokePath()
 
-            let metaLine = authorText.isEmpty ? "《\(titleText)》" : "《\(titleText)》 · \(authorText)"
-            NSAttributedString(string: metaLine, attributes: metaAttrs)
-                .draw(in: CGRect(x: horizontalInset, y: footerY + 26, width: contentWidth, height: 48))
+            meta.draw(with: CGRect(x: horizontalInset, y: footerY + 26, width: contentWidth, height: metaHeight),
+                      options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
 
             NSAttributedString(string: "书屿 · 离线摘录", attributes: subMetaAttrs)
-                .draw(at: CGPoint(x: horizontalInset, y: footerY + 80))
+                .draw(at: CGPoint(x: horizontalInset, y: footerY + metaHeight + 32))
         }
     }
 
@@ -204,33 +212,38 @@ struct QuoteCardPreviewSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 18) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
-                        .padding(.horizontal, 18)
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+                            .padding(.horizontal, 18)
 
-                    Picker("卡片风格", selection: $selectedStyle) {
-                        ForEach(QuoteCardStyle.allCases) { style in
-                            Text(style.displayName).tag(style)
+                        Picker("卡片风格", selection: $selectedStyle) {
+                            ForEach(QuoteCardStyle.allCases) { style in
+                                Text(style.displayName).tag(style)
+                            }
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 24)
-                    .accessibilityIdentifier("quote-card-style-picker")
+                        .pickerStyle(.segmented)
+                        .padding(.horizontal, 24)
+                        .accessibilityIdentifier("quote-card-style-picker")
 
-                    Button {
-                        shareItem = ShareableQuoteImage(image: image)
-                    } label: {
-                        Label("保存或分享金句卡片", systemImage: "square.and.arrow.up")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 12)
+                        Button {
+                            shareItem = ShareableQuoteImage(image: image)
+                        } label: {
+                            Label("保存或分享金句卡片", systemImage: "square.and.arrow.up")
+                                .font(.headline)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.horizontal, 24)
+                        .accessibilityIdentifier("quote-card-share-button")
+                    } else {
+                        ContentUnavailableView("内容超出单张卡片的容量", systemImage: "text.justify",
+                                               description: Text("请缩短摘录、批注或书籍信息后重试。原笔记已保留。"))
                     }
-                    .buttonStyle(.borderedProminent)
-                    .padding(.horizontal, 24)
-                    .accessibilityIdentifier("quote-card-share-button")
                 }
                 .padding(.vertical, 16)
             }

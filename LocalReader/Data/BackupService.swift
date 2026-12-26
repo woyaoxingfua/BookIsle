@@ -10,6 +10,8 @@ enum BackupService {
     static let fontsDirectoryName = "Fonts"
     static let rulesDirectoryName = "Rules"
     static let rulesFileName = "txt-rules.json"
+    static let themesDirectoryName = "Themes"
+    static let themesFileName = "custom-themes.json"
     static let manifestName = "manifest.json"
 
     static func export(
@@ -23,7 +25,7 @@ enum BackupService {
         try paths.prepare()
         let fm = FileManager.default
         let identifier = UUID().uuidString
-        let staging = paths.stagingDir.appendingPathComponent("export-\(identifier)", isDirectory: true)
+        let staging = paths.stagingDir.appendingPathComponent("backup-export-\(identifier)", isDirectory: true)
         try? fm.removeItem(at: staging)
         try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: staging) }
@@ -35,10 +37,12 @@ enum BackupService {
         let coversDestination = staging.appendingPathComponent(coversDirectoryName, isDirectory: true)
         let fontsDestination = staging.appendingPathComponent(fontsDirectoryName, isDirectory: true)
         let rulesDestination = staging.appendingPathComponent(rulesDirectoryName, isDirectory: true)
+        let themesDestination = staging.appendingPathComponent(themesDirectoryName, isDirectory: true)
         try fm.createDirectory(at: filesDestination, withIntermediateDirectories: true)
         try fm.createDirectory(at: coversDestination, withIntermediateDirectories: true)
         try fm.createDirectory(at: fontsDestination, withIntermediateDirectories: true)
         try fm.createDirectory(at: rulesDestination, withIntermediateDirectories: true)
+        try fm.createDirectory(at: themesDestination, withIntermediateDirectories: true)
         // A previous move may have been interrupted after removing its normal
         // row. Only include files still referenced by the snapshot.
         let books = try copySnapshotBooks(snapshotURL, paths: paths, files: filesDestination, covers: coversDestination)
@@ -55,6 +59,7 @@ enum BackupService {
             to: rulesDestination.appendingPathComponent(rulesFileName),
             options: .atomic
         )
+        try copyValidatedThemes(from: paths.themesDir, to: themesDestination)
 
         var privateBookCount: Int?
         var privateVaultFileName: String?
@@ -90,7 +95,8 @@ enum BackupService {
             privateVaultFileName: privateVaultFileName,
             privateVaultBookCount: privateBookCount,
             fontsDirectoryName: fontsDirectoryName,
-            rulesDirectoryName: rulesDirectoryName
+            rulesDirectoryName: rulesDirectoryName,
+            themesDirectoryName: themesDirectoryName
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -233,22 +239,29 @@ enum BackupService {
         defer { if accessing { archiveURL.stopAccessingSecurityScopedResource() } }
 
         let identifier = UUID().uuidString
-        let extractRoot = paths.stagingDir.appendingPathComponent("restore-\(identifier)", isDirectory: true)
+        let extractRoot = paths.stagingDir.appendingPathComponent("backup-restore-\(identifier)", isDirectory: true)
         try? fm.removeItem(at: extractRoot)
         try fm.createDirectory(at: extractRoot, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: extractRoot) }
 
         let archive = try await Archive(url: archiveURL, accessMode: .read)
         let entries = try await archive.entries()
+        guard entries.count <= 20_000 else {
+            throw LibraryError.invalidBackup("备份条目数量异常")
+        }
         var totalSize: UInt64 = 0
         for entry in entries where entry.type != .directory {
             guard entry.type == .file else {
                 throw LibraryError.invalidBackup("备份中包含不支持的链接文件")
             }
-            totalSize += entry.uncompressedSize
-            guard entry.uncompressedSize <= 1_500_000_000, totalSize <= 6_000_000_000 else {
+            guard entry.uncompressedSize <= 1_500_000_000 else {
                 throw LibraryError.invalidBackup("备份体积异常")
             }
+            let (nextTotal, overflow) = totalSize.addingReportingOverflow(entry.uncompressedSize)
+            guard !overflow, nextTotal <= 6_000_000_000 else {
+                throw LibraryError.invalidBackup("备份体积异常")
+            }
+            totalSize = nextTotal
         }
 
         var containsPrivatePayload = false
@@ -375,6 +388,17 @@ enum BackupService {
             extractedRules = rulesURL
         }
 
+        var extractedThemes: URL?
+        if manifest.themesDirectoryName != nil {
+            let themesURL = extractRoot.appendingPathComponent(themesDirectoryName, isDirectory: true)
+            var themesIsDirectory: ObjCBool = false
+            if fm.fileExists(atPath: themesURL.path, isDirectory: &themesIsDirectory),
+               themesIsDirectory.boolValue {
+                try validateRestoredThemes(in: themesURL)
+                extractedThemes = themesURL
+            }
+        }
+
         var stagedPrivateVaultDirectory: URL?
         if includesPrivateVault {
             guard let privateVault else {
@@ -420,11 +444,12 @@ enum BackupService {
         let oldFiles = paths.stagingDir.appendingPathComponent("old-files-\(identifier)", isDirectory: true)
         let oldCovers = paths.stagingDir.appendingPathComponent("old-covers-\(identifier)", isDirectory: true)
         let oldPrivateVault = paths.stagingDir.appendingPathComponent(
-            "old-private-vault-\(identifier)",
+            "old-private-\(identifier)",
             isDirectory: true
         )
         let oldFonts = paths.stagingDir.appendingPathComponent("old-fonts-\(identifier)", isDirectory: true)
         let oldRules = paths.stagingDir.appendingPathComponent("old-rules-\(identifier)", isDirectory: true)
+        let oldThemes = paths.stagingDir.appendingPathComponent("old-themes-\(identifier)", isDirectory: true)
         let oldDatabaseName = paths.activeDatabaseName()
         var movedOldFiles = false
         var movedOldCovers = false
@@ -436,6 +461,8 @@ enum BackupService {
         var installedFonts = false
         var movedOldRules = false
         var installedRules = false
+        var movedOldThemes = false
+        var installedThemes = false
 
         do {
             if fm.fileExists(atPath: paths.filesDir.path) {
@@ -477,8 +504,26 @@ enum BackupService {
                 installedRules = true
             }
 
+            if let extractedThemes {
+                if fm.fileExists(atPath: paths.themesDir.path) {
+                    try fm.moveItem(at: paths.themesDir, to: oldThemes)
+                    movedOldThemes = true
+                }
+                try fm.moveItem(at: extractedThemes, to: paths.themesDir)
+                installedThemes = true
+            }
+
             try paths.setActiveDatabaseName(newDatabaseName)
         } catch {
+            if installedThemes, fm.fileExists(atPath: paths.themesDir.path) {
+                try? fm.removeItem(at: paths.themesDir)
+            }
+            if movedOldThemes,
+               fm.fileExists(atPath: oldThemes.path),
+               !fm.fileExists(atPath: paths.themesDir.path)
+            {
+                try? fm.moveItem(at: oldThemes, to: paths.themesDir)
+            }
             if installedRules, fm.fileExists(atPath: paths.rulesDir.path) {
                 try? fm.removeItem(at: paths.rulesDir)
             }
@@ -533,6 +578,7 @@ enum BackupService {
         try? fm.removeItem(at: oldPrivateVault)
         try? fm.removeItem(at: oldFonts)
         try? fm.removeItem(at: oldRules)
+        try? fm.removeItem(at: oldThemes)
         if oldDatabaseName != newDatabaseName {
             let oldDB = paths.databaseURL(named: oldDatabaseName)
             try? fm.removeItem(at: oldDB)
@@ -651,6 +697,7 @@ enum BackupService {
             coversDirectoryName,
             fontsDirectoryName,
             rulesDirectoryName,
+            themesDirectoryName,
             PrivateVaultBackup.encryptedPayloadName,
         ]
         guard allowedRoots.contains(root) else {
@@ -685,6 +732,65 @@ enum BackupService {
                   CustomFontManager.isAllowedStoredFileName(String(components[1]))
             else {
                 throw LibraryError.invalidBackup("包含非法字体路径")
+            }
+            return
+        }
+        if root == themesDirectoryName {
+            if components.count == 1 {
+                guard isDirectory else { throw LibraryError.invalidBackup("包含非法主题路径") }
+                return
+            }
+            guard components.count == 2,
+                  !isDirectory,
+                  LibraryPaths.isSafeFileName(String(components[1]))
+            else {
+                throw LibraryError.invalidBackup("包含非法主题路径")
+            }
+        }
+    }
+
+    private static func copyValidatedThemes(from source: URL, to destination: URL) throws {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: source.path) else { return }
+        let items = (try? fm.contentsOfDirectory(
+            at: source,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        let allowedExts: Set<String> = ["json", "jpg", "jpeg", "png", "webp"]
+        for item in items {
+            let name = item.lastPathComponent
+            guard LibraryPaths.isSafeFileName(name),
+                  allowedExts.contains(item.pathExtension.lowercased()) else { continue }
+            let attrs = try? fm.attributesOfItem(atPath: item.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0, size <= 50_000_000 else { continue }
+            let target = destination.appendingPathComponent(name)
+            try? fm.removeItem(at: target)
+            try fm.copyItem(at: item, to: target)
+        }
+    }
+
+    private static func validateRestoredThemes(in themesDirectory: URL) throws {
+        let fm = FileManager.default
+        let items = try fm.contentsOfDirectory(
+            at: themesDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        guard items.count <= 256 else {
+            throw LibraryError.invalidBackup("主题文件数量异常")
+        }
+        let allowedExts: Set<String> = ["json", "jpg", "jpeg", "png", "webp"]
+        for item in items {
+            guard LibraryPaths.isSafeFileName(item.lastPathComponent),
+                  allowedExts.contains(item.pathExtension.lowercased()) else {
+                throw LibraryError.invalidBackup("主题文件校验失败")
+            }
+            let attrs = try fm.attributesOfItem(atPath: item.path)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+            guard size >= 0, size <= 50_000_000 else {
+                throw LibraryError.invalidBackup("主题文件体积异常")
             }
         }
     }

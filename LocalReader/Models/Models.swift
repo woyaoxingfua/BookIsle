@@ -585,6 +585,7 @@ struct BackupManifest: Codable {
     let privateVaultBookCount: Int?
     let fontsDirectoryName: String?
     let rulesDirectoryName: String?
+    let themesDirectoryName: String?
 
     init(
         formatVersion: Int,
@@ -598,7 +599,8 @@ struct BackupManifest: Codable {
         privateVaultFileName: String? = nil,
         privateVaultBookCount: Int? = nil,
         fontsDirectoryName: String? = nil,
-        rulesDirectoryName: String? = nil
+        rulesDirectoryName: String? = nil,
+        themesDirectoryName: String? = nil
     ) {
         self.formatVersion = formatVersion
         self.appVersion = appVersion
@@ -612,6 +614,7 @@ struct BackupManifest: Codable {
         self.privateVaultBookCount = privateVaultBookCount
         self.fontsDirectoryName = fontsDirectoryName
         self.rulesDirectoryName = rulesDirectoryName
+        self.themesDirectoryName = themesDirectoryName
     }
 }
 

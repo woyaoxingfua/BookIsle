@@ -167,8 +167,18 @@ final class BookImporter: @unchecked Sendable {
                 privateVault.removeEncryptedFile(named: storedFileName)
                 privateVault.removeEncryptedFile(named: storedCoverName)
             } else {
-                if let normalFileURL { try? FileManager.default.removeItem(at: normalFileURL) }
-                if let normalCoverURL { try? FileManager.default.removeItem(at: normalCoverURL) }
+                // 避免并发导入同一本书失败时误删已成功入库书籍的原件或封面。
+                let existingBooks = (try? database.fetchBooks()) ?? []
+                let fileStillReferenced = existingBooks.contains { $0.fileName == storedFileName }
+                let coverStillReferenced = storedCoverName.map { cover in
+                    existingBooks.contains { $0.coverPath == cover }
+                } ?? false
+                if !fileStillReferenced, let normalFileURL {
+                    try? FileManager.default.removeItem(at: normalFileURL)
+                }
+                if !coverStillReferenced, let normalCoverURL {
+                    try? FileManager.default.removeItem(at: normalCoverURL)
+                }
             }
             throw LibraryError.importFailed("写入数据库失败")
         }

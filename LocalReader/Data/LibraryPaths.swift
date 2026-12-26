@@ -94,6 +94,11 @@ struct LibraryPaths {
         for item in items {
             try? fm.removeItem(at: item)
         }
+        // 清理可能残留的临时导出明文笔记目录。
+        let exportsDir = fm.temporaryDirectory.appendingPathComponent("LocalReaderExports", isDirectory: true)
+        if fm.fileExists(atPath: exportsDir.path) {
+            try? fm.removeItem(at: exportsDir)
+        }
     }
 
     func importWorkspace(privateMode: Bool, batch: Bool) -> URL {
@@ -122,6 +127,11 @@ struct LibraryPaths {
             }), let values = try? fm.attributesOfItem(atPath: item.path),
                values[.type] as? FileAttributeType == .typeDirectory else { continue }
             try? fm.removeItem(at: item)
+        }
+        // 清理可能残留的临时导出明文笔记目录。
+        let exportsDir = fm.temporaryDirectory.appendingPathComponent("LocalReaderExports", isDirectory: true)
+        if fm.fileExists(atPath: exportsDir.path) {
+            try? fm.removeItem(at: exportsDir)
         }
     }
 

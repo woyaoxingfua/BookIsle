@@ -139,6 +139,18 @@ actor LibraryCoverRenderer {
               let source = CGImageSourceCreateWithURL(
                 url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary
               ) else { return nil }
+        return downsample(source, maxPixelSize: maxPixelSize)
+    }
+
+    func privateThumbnail(_ name: String, store: PrivateVaultStore) -> UIImage? {
+        guard !Task.isCancelled, LibraryPaths.isSafeFileName(name),
+              let data = try? store.decryptFile(named: name, in: store.coversDir),
+              !Task.isCancelled,
+              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return downsample(source, maxPixelSize: 840)
+    }
+
+    private func downsample(_ source: CGImageSource, maxPixelSize: Int) -> UIImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,

@@ -51,6 +51,8 @@ struct TXTRevisionHost<Content: View>: View {
     @State private var choosing = false
     @State private var pickingOwner: ObjectIdentifier?
     @State private var choice: TXTRevisionChoice?
+    @State private var pendingRevisionTempDir: URL?
+    @State private var displaySourceName: String?
     @State private var checking = false
     @State private var message: String?
     @State private var operation: Task<Void, Never>?
@@ -66,20 +68,42 @@ struct TXTRevisionHost<Content: View>: View {
                 if (error as? CocoaError)?.code != .userCancelled { message = "未能打开所选文件。" }
             }
         }
-        .sheet(item: $choice) { revision in
-            TXTRevisionConfirmation(choice: revision) { result in
+        .sheet(item: $choice, onDismiss: {
+            if !env.isImporting {
+                cleanupPendingTempDir()
+            }
+            displaySourceName = nil
+        }) { revision in
+            TXTRevisionConfirmation(choice: revision, displaySourceName: displaySourceName) { result in
                 choice = nil
                 message = result
             }
         }
+        .onChange(of: env.isImporting) { _, importing in
+            if !importing && choice == nil {
+                cleanupPendingTempDir()
+            }
+        }
         .onDisappear {
-            if choice == nil && !choosing { operation?.cancel() }
+            if choice == nil && !choosing {
+                operation?.cancel()
+                cleanupPendingTempDir()
+            }
         }
         .onChange(of: env.isPrivateMode) { _, _ in
             operation?.cancel()
             choice = nil
+            cleanupPendingTempDir()
+            displaySourceName = nil
             pickingOwner = nil
             message = nil
+        }
+    }
+
+    private func cleanupPendingTempDir() {
+        if let dir = pendingRevisionTempDir {
+            pendingRevisionTempDir = nil
+            try? FileManager.default.removeItem(at: dir)
         }
     }
 
@@ -102,9 +126,9 @@ struct TXTRevisionHost<Content: View>: View {
         checking = true
         operation = Task {
             defer { checking = false }
+            var tempToClean: URL?
             do {
                 let resolvedURL: URL
-                let tempToClean: URL?
                 if url.pathExtension.lowercased() == "zip" {
                     let extracted = try await TXTRevisionZipExtractor.extractSingleTXT(from: url)
                     resolvedURL = extracted
@@ -113,13 +137,15 @@ struct TXTRevisionHost<Content: View>: View {
                     resolvedURL = url
                     tempToClean = nil
                 }
-                defer {
-                    if let tempToClean { try? FileManager.default.removeItem(at: tempToClean) }
-                }
                 let result = try await env.reviewTXT(book, incomingURL: resolvedURL)
                 try Task.checkCancellation()
+                cleanupPendingTempDir()
+                pendingRevisionTempDir = tempToClean
+                tempToClean = nil
+                displaySourceName = url.lastPathComponent
                 choice = result
             } catch {
+                if let tempToClean { try? FileManager.default.removeItem(at: tempToClean) }
                 guard !Task.isCancelled, pickingOwner == ObjectIdentifier(env.database) else { return }
                 message = "无法验证所选 TXT 或原书，原书未更改。"
             }
@@ -172,6 +198,7 @@ struct TXTRevisionActions: View {
 private struct TXTRevisionConfirmation: View {
     @EnvironmentObject private var env: AppEnvironment
     let choice: TXTRevisionChoice
+    var displaySourceName: String? = nil
     let finish: (String?) -> Void
     @State private var working = false
     @State private var issue: String?
@@ -183,7 +210,7 @@ private struct TXTRevisionConfirmation: View {
             Form {
                 Section("核对版本") {
                     LabeledContent("原书", value: choice.book.title)
-                    LabeledContent("所选文件", value: choice.sourceURL.lastPathComponent)
+                    LabeledContent("所选文件", value: displaySourceName ?? choice.sourceURL.lastPathComponent)
                     Text(choice.explanation)
                     if let excerpt = choice.comparison.changedLine {
                         VStack(alignment: .leading, spacing: 6) {

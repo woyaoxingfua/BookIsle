@@ -380,6 +380,11 @@ enum PureLibroImportService {
         if supportedExtensions.contains(ext) {
             return !lower.contains("/__macosx/") && !lower.hasPrefix("__macosx/")
         }
+        let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp"]
+        if imageExtensions.contains(ext),
+           lower.hasPrefix("customcovers/") || lower.contains("/customcovers/") {
+            return !lower.contains("/__macosx/") && !lower.hasPrefix("__macosx/")
+        }
         return false
     }
 
@@ -390,7 +395,9 @@ enum PureLibroImportService {
         let fm = FileManager.default
         try fm.createDirectory(at: destination, withIntermediateDirectories: true)
         let parserSubdir = source.appendingPathComponent("parserBooks", isDirectory: true)
-        let scanRoot = isDirectoryNoFollow(parserSubdir) ? parserSubdir : source
+        let customCoversSubdir = source.appendingPathComponent("customCovers", isDirectory: true)
+        let hasSeparateParserBooks = isDirectoryNoFollow(parserSubdir)
+        let scanRoot = hasSeparateParserBooks ? parserSubdir : source
 
         var totalBytes: UInt64 = 0
         var skipped = 0
@@ -459,6 +466,23 @@ enum PureLibroImportService {
         }
 
         try walk(scanRoot, depth: 0)
+        if hasSeparateParserBooks && isDirectoryNoFollow(customCoversSubdir) {
+            let coversDest = destination.appendingPathComponent("customCovers", isDirectory: true)
+            try? fm.createDirectory(at: coversDest, withIntermediateDirectories: true)
+            let coverItems = (try? fm.contentsOfDirectory(at: customCoversSubdir, includingPropertiesForKeys: nil, options: [])) ?? []
+            let allowedImageExts: Set<String> = ["jpg", "jpeg", "png", "webp"]
+            for cover in coverItems {
+                guard isRegularFileNoFollow(cover) else { continue }
+                let ext = cover.pathExtension.lowercased()
+                guard allowedImageExts.contains(ext) else { continue }
+                let attrs = try? fm.attributesOfItem(atPath: cover.path)
+                let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+                guard size > 0, size <= 20 * 1024 * 1024 else { continue }
+                let target = coversDest.appendingPathComponent(cover.lastPathComponent)
+                try? fm.removeItem(at: target)
+                try? fm.copyItem(at: cover, to: target)
+            }
+        }
         return (skipped, warnings)
     }
 
@@ -495,9 +519,13 @@ enum PureLibroImportService {
             try Task.checkCancellation()
             let path = entry.path.replacingOccurrences(of: "\\", with: "/")
             guard !path.isEmpty else { continue }
+            if BatchImportService.isMacOSMetadataPath(path) {
+                continue
+            }
             if entry.type == .directory {
                 let trimmedDir = path.hasSuffix("/") ? String(path.dropLast()) : path
-                guard !trimmedDir.isEmpty, BatchImportService.isSafeArchivePath(trimmedDir) else {
+                guard !trimmedDir.isEmpty else { continue }
+                guard BatchImportService.isSafeArchivePath(trimmedDir) else {
                     throw PureLibroImportError.unsafeArchivePath(entry.path)
                 }
                 continue
@@ -662,8 +690,11 @@ enum PureLibroImportService {
         let bookFolder = bookURL.deletingLastPathComponent()
         let bookIdName = bookFolder.lastPathComponent
         let parserBooks = bookFolder.deletingLastPathComponent()
-        let customCovers = parserBooks.deletingLastPathComponent().appendingPathComponent("customCovers", isDirectory: true)
-        guard fm.fileExists(atPath: customCovers.path) else { return nil }
+        let candidateDirs = [
+            parserBooks.deletingLastPathComponent().appendingPathComponent("customCovers", isDirectory: true),
+            parserBooks.appendingPathComponent("customCovers", isDirectory: true),
+        ]
+        guard let customCovers = candidateDirs.first(where: { fm.fileExists(atPath: $0.path) }) else { return nil }
         let titleBase = bookURL.deletingPathExtension().lastPathComponent
         let exts = ["jpg", "jpeg", "png", "webp"]
         for stem in [bookIdName, titleBase] where !stem.isEmpty {

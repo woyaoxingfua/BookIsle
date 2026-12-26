@@ -1,6 +1,35 @@
 import SwiftUI
 import UIKit
 
+@MainActor
+private final class ReaderScrollClock: NSObject {
+    private var link: CADisplayLink?
+    private var previous: CFTimeInterval?
+    private var advance: ((CGFloat) -> Void)?
+
+    func start(_ advance: @escaping (CGFloat) -> Void) {
+        stop()
+        self.advance = advance
+        let display = CADisplayLink(target: self, selector: #selector(tick(_:)))
+        link = display
+        display.add(to: .main, forMode: .common)
+    }
+
+    @objc private func tick(_ display: CADisplayLink) {
+        let now = display.targetTimestamp
+        let elapsed = now - (previous ?? display.timestamp)
+        previous = now
+        if elapsed > 0 { advance?(CGFloat(min(elapsed, 1.0 / 20))) }
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        advance = nil
+        previous = nil
+    }
+}
+
 enum ReaderPanel: String, Identifiable {
     case toc
     case notes
@@ -67,6 +96,7 @@ struct ReaderContainerView: View {
     @State private var resolvedLocator: ReadingLocator?
     @State private var txtIndex: TXTBlockIndex?
     @State private var txtChapters: [TXTChapter] = []
+    @State private var preparedFileName: String?
     @State private var readerFileURL: URL?
     @State private var didPrepare = false
     @State private var didMarkOpened = false
@@ -79,9 +109,11 @@ struct ReaderContainerView: View {
     @State private var activeTimer = ActiveReadingTimer()
     @State private var readingSessionUnits: Double = 0
     @State private var lastSessionProgress: Double?
+    @State private var startedFinished = false
     @State private var sessionWasPrivate = false
     @State private var didRecordReadingSession = false
     @State private var isAutoTurning = false
+    @State private var scrollClock = ReaderScrollClock()
     @State private var autoTurnTask: Task<Void, Never>?
     @State private var bookmarkToast: String?
     @State private var bookmarkToastTask: Task<Void, Never>?
@@ -111,8 +143,9 @@ struct ReaderContainerView: View {
             }
 
             if let book {
-                if didPrepare {
+                if didPrepare, preparedFileName == book.fileName {
                     readerContent(for: book)
+                        .id(book.fileName)
                         .ignoresSafeArea()
                     HStack(spacing: 0) {
                         ReaderBrightnessEdgeControl()
@@ -199,7 +232,7 @@ struct ReaderContainerView: View {
             }
         ))
         .presentationBackground(.clear)
-        .task(id: bookId) {
+        .task(id: book?.fileName) {
             await prepare()
         }
         .task(id: env.activeCustomTheme?.backgroundImageName) {
@@ -217,7 +250,10 @@ struct ReaderContainerView: View {
             ReaderOrientationManager.shared.apply(readerPreference: pref)
         }
         .onChange(of: panel) { _, newValue in
-            if newValue != nil { stopAutoTurn() }
+            if newValue != nil {
+                stopAutoTurn()
+                env.flushTXTProgress()
+            }
         }
         .onChange(of: selectionDraft?.id) { _, newValue in
             if newValue != nil { stopAutoTurn() }
@@ -290,8 +326,12 @@ struct ReaderContainerView: View {
                     fontManager: env.fontManager,
                     customTheme: env.activeCustomTheme,
                     customThemeImage: cachedCustomThemeImage,
-                    onProgress: handleProgress,
+                    onProgress: { locator, fraction, title, excerpt in
+                        guard self.book?.fileName == book.fileName else { return }
+                        handleProgress(locator, fraction, title, excerpt)
+                    },
                     onSelection: { selection in
+                        guard self.book?.fileName == book.fileName else { return }
                         selectionDraft = SelectionDraft(selection: selection)
                     },
                     onToggleChrome: toggleChrome
@@ -302,6 +342,8 @@ struct ReaderContainerView: View {
                     initialLocator: resolvedLocator,
                     preferences: env.preferences,
                     center: center,
+                    fontManager: env.fontManager,
+                    customTheme: env.activeCustomTheme,
                     onProgress: handleProgress,
                     onSelection: { selection in
                         selectionDraft = SelectionDraft(selection: selection)
@@ -334,14 +376,20 @@ struct ReaderContainerView: View {
     }
 
     private func prepare() async {
-        guard !didPrepare, let book else { return }
+        guard let book, preparedFileName != book.fileName else { return }
+        if didPrepare {
+            stopAutoTurn()
+            resolvedLocator = nil
+            lastSessionProgress = nil
+            hasReachedBookEnd = false
+        }
         do {
             readerFileURL = try env.readerFileURL(for: book)
         } catch {
             env.alertMessage = "打开书籍失败：\(error.localizedDescription)"
             return
         }
-        if let initialLocator {
+        if !didPrepare, let initialLocator {
             resolvedLocator = initialLocator
         } else if let saved = try? env.database.loadProgress(bookId: bookId) {
             resolvedLocator = saved.locator
@@ -368,7 +416,9 @@ struct ReaderContainerView: View {
             }
             _ = center
         }
-        if !didRecordReadingSession {
+        preparedFileName = book.fileName
+        if !didRecordReadingSession, !didPrepare {
+            startedFinished = book.progression >= 1 || (book.txtAppendStartUTF16 == nil && book.progression >= 0.999)
             sessionWasPrivate = env.isPrivateMode
             sessionStartedAt = Date()
             if scenePhase == .active {
@@ -413,8 +463,9 @@ struct ReaderContainerView: View {
             bookId: bookId,
             durationSeconds: duration,
             units: units,
-            completed: completed,
-            privateBook: sessionWasPrivate
+            completed: completed && !(sessionWasPrivate && startedFinished),
+            privateBook: sessionWasPrivate,
+            active: activeTimer.activeIntervals
         )
     }
 
@@ -446,6 +497,7 @@ struct ReaderContainerView: View {
     }
 
     private func startAutoTurn() {
+        scrollClock.stop()
         autoTurnTask?.cancel()
         if previousIdleTimerDisabled == nil {
             previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
@@ -456,18 +508,9 @@ struct ReaderContainerView: View {
             chromeVisible = false
         }
         if isContinuousScrollMode {
-            autoTurnTask = Task { @MainActor in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(16))
-                    guard !Task.isCancelled else { break }
-                    let speed = min(max(env.preferences.autoScrollSpeed, 12), 140)
-                    let moved = center.smoothScroll(by: CGFloat(speed) * 0.016)
-                    if !moved {
-                        stopAutoTurn()
-                        break
-                    }
-                }
-                autoTurnTask = nil
+            scrollClock.start { elapsed in
+                let speed = min(max(env.preferences.autoScrollSpeed, 12), 140)
+                if !center.smoothScroll(by: CGFloat(speed) * elapsed) { stopAutoTurn() }
             }
         } else {
             autoTurnTask = Task { @MainActor in
@@ -487,6 +530,7 @@ struct ReaderContainerView: View {
     }
 
     private func stopAutoTurn() {
+        scrollClock.stop()
         autoTurnTask?.cancel()
         autoTurnTask = nil
         isAutoTurning = false
@@ -897,6 +941,10 @@ struct ReaderContainerView: View {
 
     private func jumpToProgression(_ fraction: Double, for book: Book) {
         let clamped = min(max(fraction, 0), 1)
+        if center.jumpToProgressionHandler != nil {
+            center.jump(toProgression: clamped)
+            return
+        }
         if let idx = ReaderChapterScrubber.currentChapterIndex(in: center.toc, progression: clamped),
            center.toc.indices.contains(idx) {
             center.jump(to: center.toc[idx].locator)
@@ -904,11 +952,10 @@ struct ReaderContainerView: View {
         }
         switch book.format {
         case .txt:
-            let approx = Int(Double(max(book.fileSize, 1)) * clamped * 0.5)
+            let approx = Int(Double(max(book.fileSize, 1)) * clamped / 3.0)
             center.jump(to: .txt(TXTLocator(chapterIndex: 0, utf16Offset: 0, progression: clamped, absoluteUTF16: approx)))
         case .pdf:
-            let pageIndex = max(0, Int((clamped * 100).rounded()))
-            center.jump(to: .pdf(PDFLocator(pageIndex: pageIndex, progression: clamped)))
+            break
         case .epub:
             break
         }
@@ -1018,9 +1065,43 @@ private struct ReaderPullDownPan: UIViewRepresentable {
             }
         }
 
+        private func hostingRootView() -> UIView? {
+            var responder: UIResponder? = self
+            while let current = responder {
+                if let vc = current as? UIViewController, vc.presentingViewController != nil {
+                    return vc.view
+                }
+                responder = current.next
+            }
+            return window?.rootViewController?.presentedViewController?.view ?? window?.rootViewController?.view
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard active, let hostView = hostingRootView() else { return false }
+            if let hostVC = hostView.next as? UIViewController, hostVC.presentedViewController != nil {
+                return false
+            }
+            guard let touchView = touch.view, touchView.isDescendant(of: hostView) else { return false }
+            if scrolling {
+                var node: UIView? = touchView
+                while let view = node {
+                    if let scroll = view as? UIScrollView, scroll.isScrollEnabled {
+                        if scroll.contentOffset.y > -scroll.adjustedContentInset.top + 4 {
+                            return false
+                        }
+                        break
+                    }
+                    node = view.superview
+                }
+            }
+            return true
+        }
+
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard active, let window, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
-            let start = pan.location(in: window)
+            let location = pan.location(in: window)
+            let delta = pan.translation(in: window)
+            let start = CGPoint(x: location.x - delta.x, y: location.y - delta.y)
             let velocity = pan.velocity(in: window)
             return ReaderPullDownBookmarkPolicy.accepts(
                 start: start,
@@ -1535,8 +1616,12 @@ private struct ReaderExitPan: UIViewRepresentable {
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-            guard !closing else { return false }
-            var node = touch.view
+            guard !closing, let hostView = hostingRootView() else { return false }
+            if let hostVC = hostView.next as? UIViewController, hostVC.presentedViewController != nil {
+                return false
+            }
+            guard let touchView = touch.view, touchView.isDescendant(of: hostView) else { return false }
+            var node: UIView? = touchView
             while let view = node {
                 if view is UIControl || (view as? UITextView)?.selectedRange.length ?? 0 > 0 { return false }
                 if let scroll = view as? UIScrollView, scroll.isZooming || scroll.isZoomBouncing { return false }

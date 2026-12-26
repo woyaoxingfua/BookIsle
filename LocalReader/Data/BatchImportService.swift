@@ -27,6 +27,16 @@ enum BatchImportService {
     static let maxArchiveUncompressedBytes: UInt64 = 2 * 1024 * 1024 * 1024
     static let maxArchiveEntries = 5_000
 
+    static func isMacOSMetadataPath(_ rawPath: String) -> Bool {
+        let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
+        let trimmed = normalized.hasSuffix("/") ? String(normalized.dropLast()) : normalized
+        let parts = trimmed.split(separator: "/")
+        guard let first = parts.first else { return false }
+        if first == "__MACOSX" { return true }
+        if let last = parts.last, last.hasPrefix("._") || last == ".DS_Store" { return true }
+        return false
+    }
+
     static func isSafeArchivePath(_ rawPath: String) -> Bool {
         let normalized = rawPath.replacingOccurrences(of: "\\", with: "/")
         guard !normalized.isEmpty, !normalized.hasPrefix("/") else { return false }
@@ -121,8 +131,13 @@ enum BatchImportService {
         for entry in entries {
             let path = entry.path.replacingOccurrences(of: "\\", with: "/")
             guard !path.isEmpty else { continue }
+            if isMacOSMetadataPath(path) {
+                continue
+            }
             if entry.type == .directory {
-                guard isSafeArchivePath(path) else {
+                let trimmedDir = path.hasSuffix("/") ? String(path.dropLast()) : path
+                guard !trimmedDir.isEmpty else { continue }
+                guard isSafeArchivePath(trimmedDir) else {
                     throw BatchImportError.unsafeArchivePath(entry.path)
                 }
                 continue

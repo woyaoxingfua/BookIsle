@@ -8,6 +8,8 @@ struct PDFReaderView: UIViewControllerRepresentable {
     let initialLocator: ReadingLocator?
     let preferences: ReaderPreferences
     let center: ReaderCommandCenter
+    var fontManager: CustomFontManager? = nil
+    var customTheme: CustomReaderTheme? = nil
     let onProgress: (ReadingLocator, Double, String, String) -> Void
     let onSelection: (ReaderTextSelection) -> Void
     let onToggleChrome: () -> Void
@@ -18,6 +20,8 @@ struct PDFReaderView: UIViewControllerRepresentable {
             initialLocator: initialLocator,
             preferences: preferences,
             center: center,
+            fontManager: fontManager,
+            customTheme: customTheme,
             onProgress: onProgress,
             onSelection: onSelection,
             onToggleChrome: onToggleChrome
@@ -25,7 +29,7 @@ struct PDFReaderView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: PDFReaderViewController, context: Context) {
-        controller.update(preferences: preferences)
+        controller.update(preferences: preferences, customTheme: customTheme)
         controller.updateCallbacks(
             onProgress: onProgress,
             onSelection: onSelection,
@@ -38,10 +42,24 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
     private let fileURL: URL
     private let initialLocator: ReadingLocator?
     private let center: ReaderCommandCenter
+    private var fontManager: CustomFontManager?
+    private var customTheme: CustomReaderTheme?
     private var preferences: ReaderPreferences
     private var onProgress: (ReadingLocator, Double, String, String) -> Void
     private var onSelection: (ReaderTextSelection) -> Void
     private var onToggleChrome: () -> Void
+
+    private var activeBackgroundColor: UIColor {
+        customTheme?.backgroundUIColor ?? preferences.theme.backgroundColor
+    }
+
+    private var activeTextColor: UIColor {
+        customTheme?.textUIColor ?? preferences.theme.textColor
+    }
+
+    private var activeSecondaryTextColor: UIColor {
+        customTheme?.secondaryTextUIColor ?? preferences.theme.secondaryTextColor
+    }
 
     private let pdfView = PDFView()
     private let reflowTextView = UITextView()
@@ -70,6 +88,8 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         initialLocator: ReadingLocator?,
         preferences: ReaderPreferences,
         center: ReaderCommandCenter,
+        fontManager: CustomFontManager? = nil,
+        customTheme: CustomReaderTheme? = nil,
         onProgress: @escaping (ReadingLocator, Double, String, String) -> Void,
         onSelection: @escaping (ReaderTextSelection) -> Void,
         onToggleChrome: @escaping () -> Void
@@ -78,6 +98,8 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         self.initialLocator = initialLocator
         self.preferences = preferences
         self.center = center
+        self.fontManager = fontManager
+        self.customTheme = customTheme
         self.onProgress = onProgress
         self.onSelection = onSelection
         self.onToggleChrome = onToggleChrome
@@ -140,14 +162,16 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         reflowTextView.isEditable = false
         reflowTextView.isSelectable = true
         reflowTextView.alwaysBounceVertical = true
+        reflowTextView.contentInsetAdjustmentBehavior = .never
+        reflowTextView.clipsToBounds = true
         reflowTextView.isHidden = true
         reflowTextView.accessibilityIdentifier = "pdf-reflow-text-view"
         view.addSubview(reflowTextView)
         NSLayoutConstraint.activate([
             reflowTextView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             reflowTextView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            reflowTextView.topAnchor.constraint(equalTo: view.topAnchor),
-            reflowTextView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            reflowTextView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            reflowTextView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4),
         ])
         let reflowTap = UITapGestureRecognizer(target: self, action: #selector(handleReflowTap(_:)))
         reflowTap.cancelsTouchesInView = false
@@ -240,6 +264,13 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         center.jumpHandler = { [weak self] locator in
             self?.jump(to: locator)
         }
+        center.jumpToProgressionHandler = { [weak self] fraction in
+            guard let self, let document = self.document, document.pageCount > 0 else { return }
+            let clamped = min(max(fraction, 0), 1)
+            let count = document.pageCount
+            let pageIndex = min(max(Int((clamped * Double(max(count - 1, 0))).rounded()), 0), count - 1)
+            self.jump(to: .pdf(PDFLocator(pageIndex: pageIndex, progression: clamped)))
+        }
         center.stepPageHandler = { [weak self] delta in
             guard let self else { return false }
             return self.stepPage(by: delta)
@@ -288,6 +319,8 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
             lastLayoutSize = view.bounds.size
             if preferences.pdfDisplayLayoutMode == .fitWidthScroll {
                 applyFitWidthScale()
+            } else if preferences.pdfDisplayLayoutMode == .twoColumnSplit {
+                applyColumnRect()
             } else if preferences.pdfDisplayLayoutMode == .textReflow {
                 renderReflowPage()
             }
@@ -298,13 +331,14 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         NotificationCenter.default.removeObserver(self)
     }
 
-    func update(preferences newPreferences: ReaderPreferences) {
+    func update(preferences newPreferences: ReaderPreferences, customTheme newCustomTheme: CustomReaderTheme? = nil) {
         let clamped = newPreferences.clamped()
-        guard clamped != preferences else { return }
+        guard clamped != preferences || newCustomTheme != customTheme else { return }
         preferences = clamped
+        customTheme = newCustomTheme
         guard isViewLoaded else { return }
-        view.backgroundColor = preferences.theme.backgroundColor
-        messageLabel.textColor = preferences.theme.secondaryTextColor
+        view.backgroundColor = activeBackgroundColor
+        messageLabel.textColor = activeSecondaryTextColor
         applyDisplayOptions()
     }
 
@@ -457,15 +491,17 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
             break
         }
 
-        if let document, let page = document.page(at: min(max(currentReflowPageIndex, 0), max(document.pageCount - 1, 0))),
-           pdfView.currentPage == nil {
-            pdfView.go(to: page)
+        if let document, let page = document.page(at: min(max(currentReflowPageIndex, 0), max(document.pageCount - 1, 0))) {
+            let currentIdx = pdfView.currentPage.map { document.index(for: $0) } ?? NSNotFound
+            if currentIdx != currentReflowPageIndex {
+                pdfView.go(to: page)
+            }
         }
 
         let shouldInvert = PDFAppearancePolicy.shouldApplyNightInvert(preferences: preferences)
         // White under the difference overlay becomes pure black, so the page
         // margins stay dark while white paper turns dark and ink turns light.
-        pdfView.backgroundColor = shouldInvert ? .white : preferences.theme.backgroundColor
+        pdfView.backgroundColor = shouldInvert ? .white : activeBackgroundColor
         nightInvertOverlay.isHidden = !shouldInvert || pdfView.isHidden
 
         let showWarm = !shouldInvert
@@ -519,17 +555,22 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         paragraph.lineSpacing = CGFloat(preferences.lineSpacing)
         paragraph.paragraphSpacing = CGFloat(preferences.paragraphSpacing)
         paragraph.alignment = preferences.textAlignment.nsTextAlignment
+        let font = fontManager?.resolvedFont(
+            customFontID: preferences.customFontID,
+            fallback: preferences.fontFamily,
+            size: CGFloat(preferences.fontSize)
+        ) ?? preferences.fontFamily.uiFont(size: CGFloat(preferences.fontSize))
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: preferences.fontFamily.uiFont(size: CGFloat(preferences.fontSize)),
-            .foregroundColor: preferences.theme.textColor,
+            .font: font,
+            .foregroundColor: activeTextColor,
             .paragraphStyle: paragraph,
         ]
         reflowTextView.contentInsetAdjustmentBehavior = .never
-        reflowTextView.backgroundColor = preferences.theme.backgroundColor
+        reflowTextView.backgroundColor = activeBackgroundColor
         reflowTextView.textContainerInset = UIEdgeInsets(
-            top: view.safeAreaInsets.top + 68,
+            top: 10,
             left: CGFloat(preferences.horizontalPadding),
-            bottom: view.safeAreaInsets.bottom + 44,
+            bottom: 16,
             right: CGFloat(preferences.horizontalPadding)
         )
         reflowTextView.attributedText = NSAttributedString(string: converted, attributes: attrs)
@@ -644,6 +685,8 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         }
         if preferences.pdfDisplayLayoutMode == .fitWidthScroll {
             applyFitWidthScale()
+        } else if preferences.pdfDisplayLayoutMode == .twoColumnSplit {
+            applyColumnRect()
         } else if preferences.pdfDisplayLayoutMode == .textReflow {
             renderReflowPage()
         }
@@ -698,10 +741,13 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         guard case let .pdf(target) = locator, let document else { return }
         let index = min(max(target.pageIndex, 0), document.pageCount - 1)
         currentReflowPageIndex = index
+        currentColumnQuadrant = 0
         guard let page = document.page(at: index) else { return }
         pdfView.go(to: page)
         if preferences.pdfDisplayLayoutMode == .textReflow {
             renderReflowPage()
+        } else if preferences.pdfDisplayLayoutMode == .twoColumnSplit {
+            applyColumnRect()
         }
         pdfView.clearSelection()
         selectionButton.isHidden = true
@@ -809,10 +855,14 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         }
         guard !pageRects.isEmpty else { return }
 
-        let firstSelectionIndex = selection.pages.firstIndex(where: { $0 === firstPage.page }) ?? 0
-        let lastSelectionIndex = selection.pages.lastIndex(where: { $0 === lastPage.page }) ?? max(selection.pages.count - 1, 0)
-        let firstCharRange = selection.range(at: firstSelectionIndex, on: firstPage.page)
-        let lastCharRange = selection.range(at: lastSelectionIndex, on: lastPage.page)
+        let firstRangeCount = selection.numberOfTextRanges(on: firstPage.page)
+        let lastRangeCount = selection.numberOfTextRanges(on: lastPage.page)
+        let firstCharRange = firstRangeCount > 0
+            ? selection.range(at: 0, on: firstPage.page)
+            : NSRange(location: NSNotFound, length: 0)
+        let lastCharRange = lastRangeCount > 0
+            ? selection.range(at: lastRangeCount - 1, on: lastPage.page)
+            : NSRange(location: NSNotFound, length: 0)
         let startCharOffset = firstCharRange.location == NSNotFound ? 0 : max(0, firstCharRange.location)
         let endCharOffset: Int
         if lastCharRange.location == NSNotFound {
@@ -954,6 +1004,9 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
     }
 
     #if DEBUG
+    var debugReflowTextViewForTesting: UITextView { reflowTextView }
+    var debugCurrentColumnQuadrantForTesting: Int { currentColumnQuadrant }
+    func debugSetColumnQuadrantForTesting(_ quadrant: Int) { currentColumnQuadrant = quadrant }
     var debugHighlightAnnotationCountsByPage: [Int: Int] {
         guard let document else { return [:] }
         var counts: [Int: Int] = [:]

@@ -311,7 +311,7 @@ enum TXTRenderSanitizer {
         for rule in activeRules {
             guard currentText.utf16.count <= maximumRenderedUTF16 else { break }
             let template = rule.replacement
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: []) else { continue }
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.anchorsMatchLines]) else { continue }
             let ns = currentText as NSString
             let fullLength = ns.length
             let fullRange = NSRange(location: 0, length: fullLength)
@@ -348,8 +348,18 @@ enum TXTRenderSanitizer {
                 }
                 if replacementLength > 0 {
                     result.append(replacement)
-                    let mappedOriginal = currentMap[min(matchRange.location, currentMap.count - 1)]
-                    newMap.append(contentsOf: repeatElement(mappedOriginal, count: replacementLength))
+                    let matchStart = currentMap[min(matchRange.location, currentMap.count - 1)]
+                    let matchEndIndex = min(NSMaxRange(matchRange), currentMap.count - 1)
+                    let matchEnd = max(matchStart, currentMap[matchEndIndex])
+                    let span = matchEnd - matchStart
+                    if span == 0 {
+                        newMap.append(contentsOf: repeatElement(matchStart, count: replacementLength))
+                    } else {
+                        for idx in 0..<replacementLength {
+                            let mapped = matchStart + (idx * span) / replacementLength
+                            newMap.append(mapped)
+                        }
+                    }
                 }
                 cursor = NSMaxRange(matchRange)
             }

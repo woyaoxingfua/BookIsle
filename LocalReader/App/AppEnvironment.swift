@@ -38,6 +38,8 @@ final class AppEnvironment: ObservableObject {
         guard let id = preferences.activeCustomThemeID else { return nil }
         return customThemes.first(where: { $0.id == id })
     }
+    @Published var pendingVaultRestoreURL: URL?
+    @Published var pendingVaultRestoreNeedsPassphrase = false
     @Published var privateReadingStatsMode: PrivateReadingStatsMode = .totalTimeOnly {
         didSet {
             UserDefaults.standard.set(privateReadingStatsMode.rawValue, forKey: "privateReadingStatsMode")
@@ -47,7 +49,13 @@ final class AppEnvironment: ObservableObject {
     private var normalDatabase: AppDatabase
     private var normalImporter: BookImporter
     private let privateVaultStore: PrivateVaultStore?
-    private var privateSession: PrivateVaultSession?
+    private(set) var shelfCovers = ShelfCoverCache()
+    private var privateSession: PrivateVaultSession? {
+        didSet {
+            shelfCovers.invalidate()
+            shelfCovers = ShelfCoverCache(store: privateSession?.store)
+        }
+    }
     private var finishingSession: PrivateVaultSession?
     var vaultSessionID: UUID? { privateSession?.id }
     private var privateImporter: BookImporter?
@@ -614,6 +622,17 @@ final class AppEnvironment: ObservableObject {
     func seedDemoLibraryIfNeeded() async {
         guard books.isEmpty else { return }
         let args = ProcessInfo.processInfo.arguments
+        if args.contains("-uiTestReaderGestures"), args.contains("-uiTestReset") {
+            let file = paths.stagingDir.appendingPathComponent("长按选字.txt")
+            defer { try? FileManager.default.removeItem(at: file) }
+            do {
+                let text = "第一章 海岸\n" + String(repeating: "潮声经过灯塔，海风穿过森林，长长的石阶一直通向山顶。", count: 260)
+                try Data(text.utf8).write(to: file)
+                _ = try await activeImporter.importFile(at: file)
+                reloadBooks()
+            } catch { alertMessage = error.localizedDescription }
+            return
+        }
         if args.contains("-uiTestGallery"), args.contains("-uiTestReset") {
             var layout = ShelfAppearance(mode: .wall)
             layout.style.columns = 3
@@ -621,6 +640,14 @@ final class AppEnvironment: ObservableObject {
             UserDefaults.standard.set(layout.data, forKey: "shelfAppearance.v1")
             do {
                 let drafts = try await DemoFixtureBuilder.shelfCovers(in: paths.stagingDir, importer: activeImporter)
+                if args.contains("-uiTestManyBooks") {
+                    for i in 1...33 {
+                        let file = paths.stagingDir.appendingPathComponent("书架样本\(i).txt")
+                        defer { try? FileManager.default.removeItem(at: file) }
+                        try Data("测试书架第\(i)本\n正文内容。".utf8).write(to: file)
+                        _ = try await activeImporter.importFile(at: file)
+                    }
+                }
                 try await applyCoverDrafts(drafts, in: database)
             } catch { alertMessage = error.localizedDescription }
             return
@@ -669,7 +696,16 @@ final class AppEnvironment: ObservableObject {
         guard progressWriter == nil else { return }
         progressWriter = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            self?.flushTXTProgress()
+            guard let self else { return }
+            if !isPrivateMode, preferences.pageTurnMode == .verticalScroll,
+               let item = pendingTXT, item.owner === normalDatabase, item.value < 1 {
+                // Keep the underlying shelf from sorting and laying out every few
+                // lines. Publish its progress at a panel, background or exit flush.
+                normalDatabase.checkpointTXTScroll(bookId: item.id, locator: item.locator, progression: item.value)
+                progressWriter = nil
+            } else {
+                flushTXTProgress()
+            }
         }
     }
 
@@ -1013,6 +1049,10 @@ final class AppEnvironment: ObservableObject {
         isPrivateMode = false
         rulesRevision += 1
         reloadBooks()
+        let exportsDir = FileManager.default.temporaryDirectory.appendingPathComponent("LocalReaderExports", isDirectory: true)
+        if FileManager.default.fileExists(atPath: exportsDir.path) {
+            try? FileManager.default.removeItem(at: exportsDir)
+        }
         finishPendingLockIfIdle()
     }
 
@@ -1614,7 +1654,7 @@ final class AppEnvironment: ObservableObject {
         let resultingUTF16Length: Int
     }
 
-    private static func makeRegex(find: String, isRegex: Bool) throws -> NSRegularExpression {
+    nonisolated private static func makeRegex(find: String, isRegex: Bool) throws -> NSRegularExpression {
         let pattern = isRegex ? find : NSRegularExpression.escapedPattern(for: find)
         return try NSRegularExpression(pattern: pattern, options: [])
     }
@@ -1628,8 +1668,22 @@ final class AppEnvironment: ObservableObject {
         guard book.format == .txt, !find.isEmpty else {
             throw LibraryError.importFailed("请输入要查找的内容。")
         }
-        let regex = try Self.makeRegex(find: find, isRegex: isRegex)
+        return try Self.previewRewrite(url: readerFileURL(for: book), find: find, replace: replace, isRegex: isRegex)
+    }
+
+    func previewRewriteInBackground(book: Book, find: String, replace: String, isRegex: Bool) async throws -> PermanentTXTReplacePreview {
+        guard !isLibraryBusy, !find.isEmpty else { throw TXTRevisionError.busy }
+        let owner = database
         let url = try readerFileURL(for: book)
+        let result = try await Task.detached(priority: .userInitiated) {
+            try Self.previewRewrite(url: url, find: find, replace: replace, isRegex: isRegex)
+        }.value
+        guard owner === database else { throw TXTRevisionError.expired }
+        return result
+    }
+
+    nonisolated private static func previewRewrite(url: URL, find: String, replace: String, isRegex: Bool) throws -> PermanentTXTReplacePreview {
+        let regex = try Self.makeRegex(find: find, isRegex: isRegex)
         let text = try TXTParser.normalizedText(contentsOf: url)
         let ns = text as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
@@ -1658,6 +1712,67 @@ final class AppEnvironment: ObservableObject {
         )
     }
 
+    private struct Rewrite {
+        let data: Data
+        let hash: String
+        let parsed: ParsedTXT
+        let index: TXTBlockIndex?
+        let edits: [(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int)]
+
+        func mapOffset(_ position: Int) -> Int {
+            var low = 0, high = edits.count
+            while low < high {
+                let mid = (low + high) / 2
+                if edits[mid].oldEnd < position { low = mid + 1 } else { high = mid }
+            }
+            guard low < edits.count else {
+                guard let last = edits.last else { return position }
+                return position + (last.newEnd - last.oldEnd)
+            }
+            let edit = edits[low]
+            if position <= edit.oldStart { return position + (edit.newStart - edit.oldStart) }
+            return edit.newStart + (position - edit.oldStart) * (edit.newEnd - edit.newStart) / (edit.oldEnd - edit.oldStart)
+        }
+    }
+
+    nonisolated private static func prepareRewrite(_ sourceURL: URL, title: String, find: String, replace: String, isRegex: Bool) throws -> Rewrite? {
+        let regex = try Self.makeRegex(find: find, isRegex: isRegex)
+        let original = try TXTParser.normalizedText(contentsOf: sourceURL)
+        let ns = original as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        let template = isRegex ? replace : NSRegularExpression.escapedTemplate(for: replace)
+        let matches = regex.matches(in: original, options: [], range: fullRange)
+        guard !matches.isEmpty else { return nil }
+        var segmentsReplaced: [(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int)] = []
+        let rebuilt = NSMutableString()
+        var cursor = 0
+        for match in matches {
+            let mr = match.range
+            guard mr.location != NSNotFound, mr.location >= cursor, NSMaxRange(mr) <= ns.length else { continue }
+            if mr.location > cursor {
+                rebuilt.append(ns.substring(with: NSRange(location: cursor, length: mr.location - cursor)))
+            }
+            let replacement = regex.replacementString(for: match, in: original, offset: 0, template: template)
+            let newStart = rebuilt.length
+            rebuilt.append(TXTParser.normalize(replacement))
+            let newEnd = rebuilt.length
+            segmentsReplaced.append((mr.location, NSMaxRange(mr), newStart, newEnd))
+            cursor = NSMaxRange(mr)
+        }
+        if cursor < ns.length {
+            rebuilt.append(ns.substring(with: NSRange(location: cursor, length: ns.length - cursor)))
+        }
+        let updated = rebuilt as String
+        let newData = Data(updated.utf8)
+        guard !newData.isEmpty else {
+            throw LibraryError.importFailed("替换后内容为空，已取消写回。")
+        }
+        let newHash = SHA256.hash(data: newData).map { String(format: "%02x", $0) }.joined()
+        let parsed = try TXTParser.parse(data: newData, fileName: title + ".txt")
+        return Rewrite(data: newData, hash: newHash, parsed: parsed,
+                       index: TXTBlockIndex.build(data: newData, normalized: parsed.text), edits: segmentsReplaced)
+    }
+
     func commitPermanentTXTReplace(
         book: Book,
         find: String,
@@ -1675,67 +1790,99 @@ final class AppEnvironment: ObservableObject {
         let wasPrivate = isPrivateMode
         let oldFileName = book.fileName
         do {
-            let regex = try Self.makeRegex(find: find, isRegex: isRegex)
+            flushTXTProgress()
             let sourceURL = try readerFileURL(for: book)
-            let original = try TXTParser.normalizedText(contentsOf: sourceURL)
-            let ns = original as NSString
-            let fullRange = NSRange(location: 0, length: ns.length)
-            let matchCount = regex.numberOfMatches(in: original, options: [], range: fullRange)
-            guard matchCount > 0 else { return 0 }
-            let template = isRegex ? replace : NSRegularExpression.escapedTemplate(for: replace)
-            let updated = regex.stringByReplacingMatches(in: original, options: [], range: fullRange, withTemplate: template)
-            let newData = Data(updated.utf8)
-            guard !newData.isEmpty else {
-                throw LibraryError.importFailed("替换后内容为空，已取消写回。")
-            }
-            let newHash = SHA256.hash(data: newData).map { String(format: "%02x", $0) }.joined()
+            let prepared = try await Task.detached(priority: .userInitiated) {
+                try Self.prepareRewrite(sourceURL, title: book.title, find: find, replace: replace, isRegex: isRegex)
+            }.value
+            try Task.checkCancellation()
+            guard owner === database else { throw TXTRevisionError.expired }
+            flushTXTProgress()
+            guard let current = try owner.book(id: book.id),
+                  current.fileName == oldFileName, current.fileHash == book.fileHash else { throw TXTRevisionError.expired }
+            guard let prepared else { return 0 }
+            let newData = prepared.data, newHash = prepared.hash
+            let parsed = prepared.parsed, txtIndex = prepared.index
             if let conflict = try owner.book(hash: newHash), conflict.id != book.id {
                 throw LibraryError.importFailed("替换后的内容与书库中另一本书完全相同，已取消。")
             }
-            let tempFile = FileManager.default.temporaryDirectory
-                .appendingPathComponent("lr-rewrite-\(UUID().uuidString).txt")
-            defer { try? FileManager.default.removeItem(at: tempFile) }
-            try newData.write(to: tempFile, options: .atomic)
 
-            let parsed = try TXTParser.parse(data: newData, fileName: book.title + ".txt")
-            let txtIndex = TXTBlockIndex.build(data: newData, normalized: parsed.text)
+            let candidate: PrivateVaultSession?
+            if wasPrivate {
+                guard let session = privateSession else { throw TXTRevisionError.expired }
+                try PrivateTXTAppend.recover(in: session)
+                candidate = try session.store.openSession(copying: session)
+            } else { candidate = nil }
+            defer { if let candidate, candidate !== privateSession { candidate.closeAndCleanup() } }
             let autoIndex = UserDefaults.standard.object(forKey: "autoIndexSearchOnImport") as? Bool ?? true
 
             let newFileName: String
-            if wasPrivate, let store = privateVaultStore {
-                newFileName = try store.writeEncryptedBook(from: tempFile)
+            var wroteNewNormalFile = false
+            if let store = candidate?.store {
+                // 私密模式直接在内存中加密落盘，绝不将明文写入系统 tmp 目录。
+                newFileName = try store.writeEncryptedBook(data: newData)
             } else {
                 newFileName = "\(newHash).txt"
                 let destURL = paths.filesDir.appendingPathComponent(newFileName)
                 if !FileManager.default.fileExists(atPath: destURL.path) {
                     try newData.write(to: destURL, options: .atomic)
+                    wroteNewNormalFile = true
                 }
             }
 
             let newTotal = max((parsed.text as NSString).length, 1)
-            let targetOffset = min(max(Int(Double(newTotal) * min(max(book.progression, 0), 1)), 0), newTotal - 1)
+            var targetOffset = min(max(Int(Double(newTotal) * current.progression), 0), newTotal - 1)
+            if targetOffset > 0, (0xDC00...0xDFFF).contains((parsed.text as NSString).character(at: targetOffset)) {
+                targetOffset -= 1
+            }
+            let fraction = current.progression == 1 ? 1 : Double(targetOffset) / Double(newTotal)
             let chapter = parsed.chapters.last(where: { $0.startUTF16 <= targetOffset }) ?? parsed.chapters.first
             let newLocator: ReadingLocator? = chapter.map { ch in
                 .txt(TXTLocator(
                     chapterIndex: ch.index,
                     utf16Offset: max(0, targetOffset - ch.startUTF16),
-                    progression: min(max(book.progression, 0), 1),
+                    progression: fraction,
                     absoluteUTF16: targetOffset
                 ))
             }
 
-            try owner.applyPermanentTXTRewrite(
-                bookId: book.id,
-                newFileName: newFileName,
-                newFileHash: newHash,
-                newFileSize: Int64(newData.count),
-                chapters: parsed.chapters,
-                segments: autoIndex ? parsed.segments : [],
-                txtIndex: txtIndex,
-                newLocator: newLocator,
-                newProgression: book.progression
-            )
+            do {
+                try (candidate?.database ?? owner).applyPermanentTXTRewrite(
+                    bookId: book.id,
+                    newFileName: newFileName,
+                    newFileHash: newHash,
+                    newFileSize: Int64(newData.count),
+                    chapters: parsed.chapters,
+                    segments: autoIndex ? parsed.segments : [],
+                    txtIndex: txtIndex,
+                    newLocator: newLocator,
+                    newProgression: fraction,
+                    newText: parsed.text,
+                    offsetMap: prepared.mapOffset
+                )
+                try candidate?.persist()
+            } catch {
+                if oldFileName != newFileName {
+                    if wasPrivate, let store = privateVaultStore {
+                        store.removeEncryptedFile(named: newFileName)
+                    } else if wroteNewNormalFile {
+                        try? FileManager.default.removeItem(at: paths.filesDir.appendingPathComponent(newFileName))
+                    }
+                }
+                throw error
+            }
 
+            if let candidate {
+                let previous = privateSession
+                privatePersistTask?.cancel()
+                privateSession = candidate
+                database = candidate.database
+                privateImporter = BookImporter(paths: paths, database: database, privateVault: candidate.store)
+                previous?.closeAndCleanup()
+            }
+            searchTask?.cancel()
+            searchHits = []
+            annotationRevision += 1
             if oldFileName != newFileName {
                 if wasPrivate, let store = privateVaultStore {
                     store.removeEncryptedFile(named: oldFileName)
@@ -1743,12 +1890,9 @@ final class AppEnvironment: ObservableObject {
                     try? FileManager.default.removeItem(at: paths.filesDir.appendingPathComponent(oldFileName))
                 }
             }
-            if wasPrivate {
-                _ = persistPrivateVaultIfNeeded(showError: true)
-            }
             reloadBooks()
             rulesRevision += 1
-            return matchCount
+            return prepared.edits.count
         } catch {
             alertMessage = "永久替换失败：\(error.localizedDescription)"
             return nil
@@ -2067,7 +2211,8 @@ final class AppEnvironment: ObservableObject {
         completed: Bool,
         date: Date = Date(),
         calendar: Calendar = .current,
-        privateBook: Bool? = nil
+        privateBook: Bool? = nil,
+        active: [DateInterval] = []
     ) {
         let duration = max(0, durationSeconds)
         let unitCount = max(0, units)
@@ -2082,7 +2227,7 @@ final class AppEnvironment: ObservableObject {
                         units: unitCount,
                         completedCount: completed ? 1 : 0,
                         date: date,
-                        calendar: calendar
+                        calendar: calendar, active: active
                     )
                     statsRevision += 1
                 } catch {
@@ -2092,13 +2237,13 @@ final class AppEnvironment: ObservableObject {
             return
         }
         do {
-            try database.recordReadingSession(
+            try normalDatabase.recordReadingSession(
                 bookId: bookId,
                 durationSeconds: duration,
                 units: unitCount,
                 completed: completed,
                 date: date,
-                calendar: calendar
+                calendar: calendar, active: active
             )
             statsRevision += 1
         } catch {
