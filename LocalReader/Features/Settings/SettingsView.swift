@@ -236,7 +236,8 @@ struct SettingsView: View {
                 Section("关于") {
                     LabeledContent("应用", value: "书屿 BookIsle")
                     LabeledContent("版本", value: appVersion)
-                    Text("一个只在本机工作的阅读器。无网络请求、无统计 SDK、无在线书源。")
+                    BookIsleUpdateRow()
+                    Text("阅读可离线使用。仅在点按检查更新时连接 GitHub，不上传书籍、笔记或阅读记录。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -394,8 +395,8 @@ struct SettingsView: View {
     }
 
     private var appVersion: String {
-        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.3"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "5"
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "35"
         return "\(short) (\(build))"
     }
 

@@ -21,6 +21,7 @@
 		26312B4D072764FA10ED5E67 /* EPUBTypographyControls.swift in Sources */ = {isa = PBXBuildFile; fileRef = 85F6A19C6E50CE14AB9B8A20 /* EPUBTypographyControls.swift */; };
 		2ACC0AFCE7DFCC7B8B38163D /* CoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC6855F13DC6BEBE4441EB8E /* CoreTests.swift */; };
 		2CA1E814B2B854D536C892B4 /* SmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF5EB2C515CF1A7BDA1B7682 /* SmokeTests.swift */; };
+		3D35099189D3904FFD88B47F /* BookIsleReleaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3E87D99181AAC6E5342EE02 /* BookIsleReleaseTests.swift */; };
 		3D62E3588B87EE399A5FC691 /* PureLibroImportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF738563E43132DB95226151 /* PureLibroImportView.swift */; };
 		3DB02AD2438AFDE01523BADA /* ReadiumShared in Frameworks */ = {isa = PBXBuildFile; productRef = 5B7E0F89E741C473B96D9D9F /* ReadiumShared */; };
 		3DF75CD20C0DC0D816EC250A /* EPUBTypographyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78956AA61D6D13F79BA5ED3D /* EPUBTypographyTests.swift */; };
@@ -38,6 +39,7 @@
 		56CD1B136A8F743FBBBF51E1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E8878E493592AE9FCB9E98AC /* Assets.xcassets */; };
 		5838A27F0A7FBAC4F49D7579 /* PureLibroImportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 413A7CD0CBA7F1A2C5F2C0DD /* PureLibroImportTests.swift */; };
 		6127FE4A9F40F109BF556F10 /* Reader240Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16A94725B3B7949E582281D9 /* Reader240Tests.swift */; };
+		612D75D996CFBE9956ED171B /* BookIsleUpdateRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A9B92F80D26F8B21B5D2FF0 /* BookIsleUpdateRow.swift */; };
 		61DC5CDC52F2B9B2F2F36E6F /* BookTransferViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = C87891702EE705F754CA3182 /* BookTransferViews.swift */; };
 		633AE86FBFE374DE7A18AFA8 /* ReadingStatsModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7214DE59A7D18DC5467BB43C /* ReadingStatsModels.swift */; };
 		64F57C33CD34BAAE078FC5EF /* BookTransferArchiveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3B0A4255D550F0A0923ACE1 /* BookTransferArchiveTests.swift */; };
@@ -194,6 +196,7 @@
 		79434F557FAF424A72A0E14E /* AppEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEnvironment.swift; sourceTree = "<group>"; };
 		8175A23A4F475EF75F5C98A0 /* BookTransferService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTransferService.swift; sourceTree = "<group>"; };
 		85F6A19C6E50CE14AB9B8A20 /* EPUBTypographyControls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EPUBTypographyControls.swift; sourceTree = "<group>"; };
+		8A9B92F80D26F8B21B5D2FF0 /* BookIsleUpdateRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookIsleUpdateRow.swift; sourceTree = "<group>"; };
 		8B9FFDDBE03B75CC0F06CC17 /* QuoteCardRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuoteCardRenderer.swift; sourceTree = "<group>"; };
 		8BFC74EFBD8D3AFC0E4F5593 /* BookTransferEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookTransferEnvironment.swift; sourceTree = "<group>"; };
 		8FD3F2F6CBBBDA723E948D8B /* TXTAbsoluteLocatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXTAbsoluteLocatorTests.swift; sourceTree = "<group>"; };
@@ -230,6 +233,7 @@
 		DECFAA6F6FAA1FC629B25B7A /* LocalReaderTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = LocalReaderTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		E190DFF3D2698E0FD02F6652 /* PrivateVaultStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateVaultStore.swift; sourceTree = "<group>"; };
 		E32F160C2DFB292A8734D5E6 /* AppDatabase.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDatabase.swift; sourceTree = "<group>"; };
+		E3E87D99181AAC6E5342EE02 /* BookIsleReleaseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookIsleReleaseTests.swift; sourceTree = "<group>"; };
 		E7366B58EC8DDCD34D6F3F9F /* VaultViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultViews.swift; sourceTree = "<group>"; };
 		E8878E493592AE9FCB9E98AC /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		EB29731EC2E2A196A4AE99D3 /* VaultDeletionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VaultDeletionTests.swift; sourceTree = "<group>"; };
@@ -351,6 +355,7 @@
 		7B5019E446572B5309DA9725 /* Settings */ = {
 			isa = PBXGroup;
 			children = (
+				8A9B92F80D26F8B21B5D2FF0 /* BookIsleUpdateRow.swift */,
 				AEEEC2E3A3A60821D7F85B3C /* BookOrganization.swift */,
 				DB5425D5C95856278929EB78 /* LibraryStorageView.swift */,
 				410CB384373E2FC8251F8589 /* MergeLibraryView.swift */,
@@ -452,6 +457,7 @@
 		BE1C15D99735529D5C3125F8 /* LocalReaderTests */ = {
 			isa = PBXGroup;
 			children = (
+				E3E87D99181AAC6E5342EE02 /* BookIsleReleaseTests.swift */,
 				F3B0A4255D550F0A0923ACE1 /* BookTransferArchiveTests.swift */,
 				74B12C523344ABBB89B97588 /* BookTransferServiceTests.swift */,
 				CC6855F13DC6BEBE4441EB8E /* CoreTests.swift */,
@@ -644,6 +650,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				3D35099189D3904FFD88B47F /* BookIsleReleaseTests.swift in Sources */,
 				64F57C33CD34BAAE078FC5EF /* BookTransferArchiveTests.swift in Sources */,
 				69D1A1DB84A49DA9C60DACD7 /* BookTransferServiceTests.swift in Sources */,
 				2ACC0AFCE7DFCC7B8B38163D /* CoreTests.swift in Sources */,
@@ -691,6 +698,7 @@
 				F58735933CA689987BA4A223 /* BatchImportService.swift in Sources */,
 				463FE5865D0CF98ABF493DBF /* BookBundle.swift in Sources */,
 				845AA0063AAD87AD52EC0450 /* BookImporter.swift in Sources */,
+				612D75D996CFBE9956ED171B /* BookIsleUpdateRow.swift in Sources */,
 				98E030D357B74B21FB7DD8F9 /* BookOrganization.swift in Sources */,
 				896EE772FA30F52EFB09847C /* BookTransferArchive.swift in Sources */,
 				A8F204C10AF6876672E87CAD /* BookTransferEnvironment.swift in Sources */,
@@ -826,14 +834,14 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_TESTABILITY = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = "DEBUG=1";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Config/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 2.5.3;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.localreader.ios;
 				PRODUCT_NAME = LocalReader;
 				SUPPORTS_MACCATALYST = NO;
@@ -870,12 +878,12 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 34;
+				CURRENT_PROJECT_VERSION = 35;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Config/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 2.5.3;
+				MARKETING_VERSION = 1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.localreader.ios;
 				PRODUCT_NAME = LocalReader;
 				SUPPORTS_MACCATALYST = NO;

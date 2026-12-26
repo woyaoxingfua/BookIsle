@@ -4,7 +4,7 @@
   <p><em>于书海之中，留一座自己的岛。</em></p>
   <p>在 iPhone 上读自己的 TXT、EPUB 和 PDF。</p>
   <p>无需注册，离线阅读。书籍、进度和笔记都保存在本机。</p>
-  <p><strong>iOS 17+</strong>　·　SwiftUI + UIKit　·　2.5.3 (34)</p>
+  <p><strong>iOS 17+</strong>　·　SwiftUI + UIKit　·　1.0 (35)</p>
   <p><a href="docs/GUIDE.md">图文指南</a>　·　<a href="https://github.com/woyaoxingfua/BookIsle/releases">下载 IPA</a>　·　<a href="#build">构建与安装</a>　·　<a href="docs/DEPENDENCIES.md">第三方组件</a></p>
 </div>
 
@@ -68,6 +68,8 @@
 
 ## 数据与限制
 
+- **检查更新**　在「设置与备份 → 关于」点「检查更新」，应用会访问 GitHub 查询最新正式版。没有后台轮询或自动安装，也不会发送书籍、笔记或进度。
+
 - 应用没有在线书源或账号同步服务。请自行导入有权使用的图书。图片扫描版 PDF 可以按原页阅读，应用不提供 OCR。
 - 整库迁移使用 `.lrbackup`。只带走几本书时，可从「书籍信息」或批量操作导出 `.lrbook`。[查看导出区别和恢复步骤](docs/GUIDE.md#backup)
 - 图片均来自 iPhone 16 模拟器和项目内的示例数据。示例书不随正式版预装。
@@ -78,7 +80,7 @@
 **安装发布版**　从 [Releases](https://github.com/woyaoxingfua/BookIsle/releases/latest) 下载同一版本的 IPA 和 `.sha256` 文件，先校验，再自行签名。以下命令适用于 macOS，在下载目录运行。
 
 ```bash
-shasum -a 256 -c BookIsle-2.5.3-build34-unsigned.ipa.sha256
+shasum -a 256 -c BookIsle-1.0-build35-unsigned.ipa.sha256
 ```
 
 **从「本地阅读」升级**　先导出整库备份，保留原应用，沿用之前的签名身份与应用标识进行覆盖安装。书屿保留了原有的工程名 `LocalReader` 与默认 Bundle Identifier `com.localreader.ios`。
@@ -101,7 +103,9 @@ bash scripts/test.sh
 bash scripts/package_unsigned_ipa.sh
 ```
 
-打包输出为 `outputs/BookIsle-2.5.3-build34-unsigned.ipa` 和 SHA-256 校验文件。无签名 IPA 需要签名后才能安装到真机。
+发布正式版时，请递增内部构建号，用公开版本号创建对应标签（如 `v1.0`），并保留脚本生成的 IPA 文件名。客户端从最新正式版的 IPA 文件名读取构建号。
+
+打包输出为 `outputs/BookIsle-1.0-build35-unsigned.ipa` 和 SHA-256 校验文件。无签名 IPA 需要签名后才能安装到真机。
 
 [使用指南](docs/GUIDE.md) · [第三方组件与许可证](docs/DEPENDENCIES.md)
 
