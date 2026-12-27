@@ -53,7 +53,8 @@ extension AppDatabase {
     @discardableResult
     func validateTXTAppend(book: Book, original: Data, incoming: Data) throws -> TXTAppendPreview {
         let revision = try TXTAppendRevision(
-            book: book, chapters: appendChapters(for: book), original: original, incoming: incoming
+            book: book, chapters: appendChapters(for: book), original: original, incoming: incoming,
+            config: chapterRule(for: book.id) ?? .default
         )
         return try dbQueue.read { db in
             let records = try revision.rebaseRecords(in: db)
@@ -80,7 +81,8 @@ extension AppDatabase {
             throw TXTAppendDatabaseError.fileConflict
         }
         let revision = try TXTAppendRevision(
-            book: book, chapters: appendChapters(for: book), original: original, incoming: incoming
+            book: book, chapters: appendChapters(for: book), original: original, incoming: incoming,
+            config: chapterRule(for: book.id) ?? .default
         )
         let index = TXTBlockIndex.build(data: incoming, normalized: revision.parsed.text)
         let indexData = try index.map { try JSONEncoder().encode($0) }
@@ -128,7 +130,7 @@ private struct TXTAppendRevision {
     let destination: TXTAnchorResolver
     let appendedLocator: TXTLocator
 
-    init(book: Book, chapters: [TXTChapter], original: Data, incoming: Data) throws {
+    init(book: Book, chapters: [TXTChapter], original: Data, incoming: Data, config: TXTChapterRuleConfig) throws {
         guard book.format == .txt, book.fileSize == Int64(original.count) else {
             throw TXTAppendDatabaseError.staleBook
         }
@@ -140,7 +142,7 @@ private struct TXTAppendRevision {
         }
         let comparison = try review.compare(incoming: incoming)
         guard comparison.outcome == .appendCandidate else { throw TXTAppendDatabaseError.invalidAppend }
-        let parsed = try TXTParser.parse(data: incoming, fileName: book.fileName)
+        let parsed = try TXTParser.parse(data: incoming, fileName: book.fileName, config: config)
         try Task.checkCancellation()
         let destination = TXTAnchorResolver(normalizedText: parsed.text, chapters: parsed.chapters)
         // A newly detected heading can suppress a short preface. Never silently
@@ -255,6 +257,7 @@ private struct TXTAppendRevision {
         }
         // The existing content-table triggers update search_fts on delete and
         // insert. The same rows also drive the LIKE path for short queries.
+        guard try Bool.fetchOne(db, sql: "SELECT index_enabled FROM books WHERE id = ?", arguments: [book.id]) == true else { return }
         try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [book.id])
         let insertSQL = try db.makeStatement(sql: """
             INSERT INTO search_segments(book_id, segment_index, title, text, locator_json) VALUES (?, ?, ?, ?, ?)

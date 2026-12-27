@@ -38,7 +38,7 @@ struct PDFReaderView: UIViewControllerRepresentable {
     }
 }
 
-final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelegate {
+final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelegate, UITextViewDelegate {
     private let fileURL: URL
     private let initialLocator: ReadingLocator?
     private let center: ReaderCommandCenter
@@ -72,6 +72,9 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
     private var lockedDocument: PDFDocument?
     private var originalCropBoxes: [ObjectIdentifier: CGRect] = [:]
     private var appliedAutoCrop = false
+    private var cropTask: Task<Void, Never>?
+    private var cropWorker: PDFCropWorker?
+    private var reflowMapping: SanitizedTXT?
     private var didPromptForPassword = false
     private var highlights: [Highlight] = []
     private var cancellables = Set<AnyCancellable>()
@@ -159,6 +162,7 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         ])
 
         reflowTextView.translatesAutoresizingMaskIntoConstraints = false
+        reflowTextView.delegate = self
         reflowTextView.isEditable = false
         reflowTextView.isSelectable = true
         reflowTextView.alwaysBounceVertical = true
@@ -328,6 +332,7 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
     }
 
     deinit {
+        cropTask?.cancel()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -371,10 +376,6 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         didPromptForPassword = false
         appliedAutoCrop = false
         originalCropBoxes = [:]
-        for index in 0..<opened.pageCount {
-            guard let page = opened.page(at: index) else { continue }
-            originalCropBoxes[ObjectIdentifier(page)] = page.bounds(for: .cropBox)
-        }
         pdfView.document = opened
         pdfView.isHidden = false
         pdfView.autoScales = true
@@ -430,6 +431,7 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
             let password = alert?.textFields?.first?.text ?? ""
             switch PDFUnlockService.unlock(locked, password: password) {
             case .unlocked, .alreadyUnlocked:
+                self.cropWorker = PDFCropWorker(url: self.fileURL, password: password)
                 self.install(document: locked)
             case .wrongPassword:
                 DispatchQueue.main.async {
@@ -549,8 +551,8 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         guard let document, document.pageCount > 0 else { return }
         currentReflowPageIndex = min(max(currentReflowPageIndex, 0), document.pageCount - 1)
         guard let page = document.page(at: currentReflowPageIndex) else { return }
-        let rawText = PDFReflowExtractor.extractCleanText(from: page)
-        let converted = ChineseVariantConverter.convert(rawText, mode: preferences.chineseConversion)
+        reflowMapping = PDFReflowExtractor.mapped(page.string ?? "", mode: preferences.chineseConversion)
+        let converted = reflowMapping?.renderedText ?? PDFReflowExtractor.extractCleanText(from: page)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = CGFloat(preferences.lineSpacing)
         paragraph.paragraphSpacing = CGFloat(preferences.paragraphSpacing)
@@ -573,7 +575,37 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
             bottom: 16,
             right: CGFloat(preferences.horizontalPadding)
         )
-        reflowTextView.attributedText = NSAttributedString(string: converted, attributes: attrs)
+        let attributed = NSMutableAttributedString(string: converted, attributes: attrs)
+        if let map = reflowMapping {
+            for mark in highlights {
+                guard case .pdf(let location) = mark.locator else { continue }
+                let first = mark.pdfStartPage ?? location.pageIndex
+                let last = mark.pdfEndPage ?? first
+                guard first <= currentReflowPageIndex, currentReflowPageIndex <= last else { continue }
+                let range: NSRange
+                if let a = mark.pdfStartCharOffset, let b = mark.pdfEndCharOffset {
+                    let start = currentReflowPageIndex == first ? a : 0
+                    let end = currentReflowPageIndex == last ? b : map.originalLength
+                    guard start >= 0, end > start, end <= map.originalLength else { continue }
+                    range = map.renderedRange(forOriginal: NSRange(location: start, length: end - start))
+                } else {
+                    guard !mark.quote.isEmpty else { continue }
+                    let raw = map.originalText as NSString
+                    let match = raw.range(of: mark.quote)
+                    guard match.location != NSNotFound,
+                          raw.range(of: mark.quote, options: .backwards) == match else { continue }
+                    range = map.renderedRange(forOriginal: match)
+                }
+                guard range.length > 0, NSMaxRange(range) <= attributed.length else { continue }
+                if mark.style == .underline {
+                    attributed.addAttributes([.underlineStyle: NSUnderlineStyle.single.rawValue,
+                                              .underlineColor: mark.color.uiColor], range: range)
+                } else {
+                    attributed.addAttribute(.backgroundColor, value: mark.color.uiColor.withAlphaComponent(0.38), range: range)
+                }
+            }
+        }
+        reflowTextView.attributedText = attributed
         reflowTextView.setContentOffset(.zero, animated: false)
     }
 
@@ -653,22 +685,37 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         guard let document else { return }
         if preferences.pdfAutoCropWhitespace {
             guard !appliedAutoCrop else { return }
-            let plan = PDFAutoCropService.plan(for: document)
+            appliedAutoCrop = true
+            let url = fileURL, count = document.pageCount
+            let current = pdfView.currentPage.map { document.index(for: $0) } ?? currentReflowPageIndex
+            let start = min(max(0, current), max(0, count - 1))
+            let existing = cropWorker
+            cropTask = Task { [weak self, weak document] in
+                let created = await Task.detached(priority: .utility) {
+                    existing ?? PDFCropWorker(url: url, password: nil)
+                }.value
+                guard let worker = created, !Task.isCancelled else { return }
+                self?.cropWorker = worker
+                for distance in 0..<count {
+                    for index in distance == 0 ? [start] : [start + distance, start - distance] {
+                        guard !Task.isCancelled else { return }
+                        guard (0..<count).contains(index), let normalized = await worker.crop(index),
+                              !Task.isCancelled, let self, let document, self.document === document,
+                              let page = document.page(at: index) else { continue }
+                        self.originalCropBoxes[ObjectIdentifier(page)] = page.bounds(for: .cropBox)
+                        page.setBounds(PDFCropCalculator.cropBox(from: normalized, in: page.bounds(for: .mediaBox)), for: .cropBox)
+                        if distance < 2 || distance % 12 == 0 { self.pdfView.layoutDocumentView() }
+                    }
+                }
+                if !Task.isCancelled { self?.pdfView.layoutDocumentView() }
+            }
+        } else if appliedAutoCrop {
+            cropTask?.cancel()
             for index in 0..<document.pageCount {
-                guard let page = document.page(at: index) else { continue }
-                let mediaBox = page.bounds(for: .mediaBox)
-                let normalized = plan[index] ?? PDFCropCalculator.fullPage
-                let box = PDFCropCalculator.cropBox(from: normalized, in: mediaBox)
+                guard let page = document.page(at: index), let box = originalCropBoxes[ObjectIdentifier(page)] else { continue }
                 page.setBounds(box, for: .cropBox)
             }
-            appliedAutoCrop = true
-            pdfView.layoutDocumentView()
-        } else if appliedAutoCrop {
-            for index in 0..<document.pageCount {
-                guard let page = document.page(at: index) else { continue }
-                let original = originalCropBoxes[ObjectIdentifier(page)] ?? page.bounds(for: .mediaBox)
-                page.setBounds(original, for: .cropBox)
-            }
+            originalCropBoxes.removeAll()
             appliedAutoCrop = false
             pdfView.layoutDocumentView()
         }
@@ -795,8 +842,24 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
 
     // MARK: - Selection
 
+    func textViewDidChangeSelection(_ textView: UITextView) {
+        guard textView === reflowTextView, !textView.isHidden else { return }
+        selectionButton.isHidden = textView.selectedRange.length == 0 || reflowMapping == nil
+        selectionButton.isEnabled = true
+        selectionButton.configuration?.title = "划线 / 笔记"
+    }
+
+    private func activeSelection() -> PDFSelection? {
+        guard preferences.pdfDisplayLayoutMode == .textReflow else { return pdfView.currentSelection }
+        guard let page = document?.page(at: currentReflowPageIndex), let mapping = reflowMapping,
+              reflowTextView.selectedRange.length > 0 else { return nil }
+        let range = mapping.originalRange(forRendered: reflowTextView.selectedRange)
+        guard range.length > 0, NSMaxRange(range) <= page.numberOfCharacters else { return nil }
+        return page.selection(for: range)
+    }
+
     @objc private func selectionChanged() {
-        let selection = pdfView.currentSelection
+        let selection = activeSelection()
         let text = selection?.string?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !text.isEmpty, let selection else {
@@ -814,7 +877,7 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
     @objc private func createSelectionHighlight() {
         guard
             let document,
-            let selection = pdfView.currentSelection,
+            let selection = activeSelection(),
             let rawText = selection.string,
             !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
             !selection.pages.isEmpty
@@ -875,6 +938,7 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         let quote = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         let legacyRects = pageRects.filter { $0.pageIndex == firstPage.index }.map(\.rect)
         pdfView.clearSelection()
+        reflowTextView.selectedRange = NSRange(location: 0, length: 0)
         selectionButton.isHidden = true
         onSelection(
             ReaderTextSelection(
@@ -898,6 +962,11 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
         guard !isApplyingHighlights, let document else { return }
         isApplyingHighlights = true
         defer { isApplyingHighlights = false }
+        if preferences.pdfDisplayLayoutMode == .textReflow {
+            let offset = reflowTextView.contentOffset
+            renderReflowPage()
+            reflowTextView.setContentOffset(offset, animated: false)
+        }
         let marker = "LocalReader:"
 
         for pageIndex in 0..<document.pageCount {

@@ -562,8 +562,9 @@ enum PureLibroImportService {
             }
             try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? fm.removeItem(at: target)
-            let checksum = try await archive.extract(entry, to: target)
-            guard checksum == entry.checksum else {
+            do {
+                try await BookTransferArchive.extractChecked(archive, entry, to: target)
+            } catch BookTransferArchive.Failure.checksum {
                 try? fm.removeItem(at: target)
                 warnings.append("校验失败已跳过：\((path as NSString).lastPathComponent)")
                 skipped += 1
@@ -729,7 +730,7 @@ enum PureLibroImportService {
                     targetBook = found
                     isExisting = true
                 } else {
-                    targetBook = try await importer.importFile(at: item.stagedFileURL)
+                    targetBook = try await importer.importFile(at: item.stagedFileURL, buildSearchIndex: BookImporter.indexNewBooks)
                     isExisting = false
                     importedBooks += 1
                     if let coverURL = item.customCoverURL {

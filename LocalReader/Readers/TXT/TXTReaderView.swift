@@ -130,7 +130,11 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     private var scrollRemainder: CGFloat = 0
     private var lastScrollSample: CFTimeInterval = 0
     private var lastSampleY: CGFloat = -.infinity
-    private var crossingDirection: Int?
+    private enum WindowTransition {
+        case turn(Int)
+        case jump
+    }
+    private var windowTransition: WindowTransition?
     private var pageCache: [Int: NSAttributedString] = [:]
     private var pendingOffset: Int?
     private var indexedConfig: TXTChapterRuleConfig?
@@ -587,7 +591,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         renderedCache.removeAll()
         let config = chapterConfig
         if indexedConfig != config {
-            if config.isDefault && !importedChapters.isEmpty {
+            if indexedConfig == nil && config.isDefault && !importedChapters.isEmpty {
                 installChapters(importedChapters)
             } else if windowed {
                 let document = self.source
@@ -637,11 +641,56 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         return NSRange(location: start, length: boundary(index + 1 + overlap) - start)
     }
 
-    private func display(at offset: Int, reset: Bool, direction: Int = 1, followingScroll: Bool = false, crossing: Bool = false) {
-        crossingDirection = crossing ? direction : nil
+    private func extendTailWindowIfNeeded(at index: Int, anchor: Int, resetSelection: Bool, transition: WindowTransition?) -> Bool {
+        guard windowed,
+              preferences.pageTurnMode != .verticalScroll,
+              pendingOffset == nil,
+              pages.indices.contains(index),
+              index == pages.count - 1,
+              NSMaxRange(windowRange) < source.length
+        else { return false }
+
+        let windowEnd = NSMaxRange(windowRange)
+        let pageStart = pages[index].originalRange.location
+        let chapterEnd: Int
+        if let chapter = resolvedChapters.last(where: { $0.startUTF16 <= pageStart }) {
+            chapterEnd = chapter.startUTF16 + chapter.lengthUTF16
+        } else if let firstChapter = resolvedChapters.first {
+            chapterEnd = firstChapter.startUTF16
+        } else {
+            chapterEnd = source.length
+        }
+        // A short page at a real chapter boundary is intentional. Only extend
+        // when this chapter still has original text in the next storage block.
+        guard chapterEnd > windowEnd else { return false }
+
+        let safeAnchor = min(max(anchor, windowRange.location), windowEnd - 1)
+        let base = range(around: safeAnchor)
+        let following = range(around: windowEnd)
+        let start = max(windowRange.location, base.location)
+        let end = max(windowEnd, NSMaxRange(following))
+        let extended = NSRange(location: start, length: end - start)
+        guard extended != windowRange,
+              extended.length > 0,
+              NSLocationInRange(safeAnchor, extended)
+        else { return false }
+
+        display(at: safeAnchor, reset: resetSelection, transition: transition, requestedRange: extended)
+        return true
+    }
+
+    private func display(
+        at offset: Int,
+        reset: Bool,
+        direction: Int = 1,
+        followingScroll: Bool = false,
+        transition: WindowTransition? = nil,
+        requestedRange: NSRange? = nil
+    ) {
+        windowTransition = transition
         followsScroll = followingScroll
         guard offset >= 0, offset < source.length else { return }
-        let slice = range(around: offset)
+        let slice = requestedRange ?? range(around: offset)
         renderTask?.cancel()
         deferredWindow = nil
         pendingOffset = offset
@@ -700,7 +749,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let next = direction > 0 ? NSMaxRange(slice) : slice.location - 1
         let hasNext = next >= 0 && next < source.length
         if rendered.renderedText.isEmpty && hasNext {
-            display(at: next, reset: reset, direction: direction)
+            display(at: next, reset: reset, direction: direction, transition: windowTransition)
             return
         }
         changingWindow = true
@@ -875,10 +924,23 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             }
             hasPositioned = true
             currentPageIndex = pageIndex(forOriginalOffset: targetOffset ?? 0)
-            if let direction = crossingDirection {
-                crossingDirection = nil
+            let visibleAnchor = targetOffset ?? pages[currentPageIndex].originalRange.location
+            if extendTailWindowIfNeeded(
+                at: currentPageIndex,
+                anchor: visibleAnchor,
+                resetSelection: resetSelection,
+                transition: windowTransition
+            ) {
+                return
+            }
+            let transition = windowTransition
+            windowTransition = nil
+            switch transition {
+            case .turn(let direction):
                 animateTurn(to: currentPageIndex, delta: direction)
-            } else {
+            case .jump:
+                renderJump()
+            case nil:
                 renderCurrentPage(resetSelection: resetSelection)
                 reportCurrentPage()
             }
@@ -1069,6 +1131,32 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         guard !pages.isEmpty else { return 0 }
         let originalLength = max(source.length, 1)
         let clamped = min(max(offset, 0), originalLength - 1)
+
+        // Chapter headings and other content may be hidden by render rules. In that
+        // case the previous page's reverse-mapped original range can also contain
+        // the hidden heading, although the requested visible character starts on
+        // the next page. Resolve in rendered coordinates before using original
+        // ranges so chapter jumps and saved-position restores select visible text.
+        if let sanitized {
+            let localOffset = clamped - windowRange.location
+            let renderedLength = (sanitized.renderedText as NSString).length
+            if localOffset >= 0 && localOffset <= sanitized.originalLength {
+                let renderedRange = sanitized.renderedRange(
+                    forOriginal: NSRange(location: localOffset, length: 0)
+                )
+                let target = min(max(renderedRange.location, 0), renderedLength)
+                if let index = pages.firstIndex(where: {
+                    $0.renderedRange.location <= target && target < NSMaxRange($0.renderedRange)
+                }) {
+                    return index
+                }
+                if let index = pages.firstIndex(where: { $0.renderedRange.location >= target }) {
+                    return index
+                }
+                return pages.count - 1
+            }
+        }
+
         if let index = pages.firstIndex(where: { $0.originalRange.location <= clamped && clamped < NSMaxRange($0.originalRange) }) {
             return index
         }
@@ -1524,8 +1612,13 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             return
         }
         let targetIndex = pageIndex(forOriginalOffset: offset)
+        if extendTailWindowIfNeeded(at: targetIndex, anchor: offset, resetSelection: true, transition: .jump) { return }
         guard targetIndex != currentPageIndex || textView.selectedRange.length > 0 else { return }
         currentPageIndex = targetIndex
+        renderJump()
+    }
+
+    private func renderJump() {
         textView.selectedRange = NSRange(location: 0, length: 0)
         UIView.transition(with: pageContainer, duration: 0.16, options: [.transitionCrossDissolve, .allowAnimatedContent]) {
             self.renderCurrentPage(resetSelection: true)
@@ -1574,7 +1667,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             }
             guard pendingOffset == nil else { return }
             cancelCoverTransitionIfNeeded()
-            display(at: next, reset: true, direction: delta, crossing: true)
+            display(at: next, reset: true, direction: delta, transition: .turn(delta))
             return
         }
         let target = min(max(currentPageIndex + delta, 0), pages.count - 1)
@@ -1582,6 +1675,15 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             if delta > 0 && currentPageIndex >= pages.count - 1 && (!windowed || NSMaxRange(windowRange) >= source.length) {
                 center.onReachBookEnd?()
             }
+            return
+        }
+        // A single step from the penultimate page can reach a partial tail.
+        if extendTailWindowIfNeeded(
+            at: target,
+            anchor: pages[target].originalRange.location,
+            resetSelection: true,
+            transition: .turn(delta)
+        ) {
             return
         }
         animateTurn(to: target, delta: delta)

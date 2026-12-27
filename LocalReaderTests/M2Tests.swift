@@ -1108,6 +1108,10 @@ final class M2Tests: XCTestCase {
         let book = try await importer.importFile(at: url)
         XCTAssertEqual(book.format, .pdf)
         XCTAssertEqual(try database.bookCount(), 1)
+        let output = try await BookTransferService.export([.init(book: book, mode: .withData, progress: true)],
+                                                          paths: paths, database: database)
+        defer { output.cleanup() }
+        XCTAssertEqual(output.skippedPDFs, [book.title])
         let storedURL = paths.fileURL(named: book.fileName)
         let storedHash = try BookImporter.sha256Hex(of: storedURL)
         let opened = try XCTUnwrap(PDFDocument(url: storedURL))
@@ -1118,6 +1122,31 @@ final class M2Tests: XCTestCase {
         XCTAssertEqual(try BookImporter.sha256Hex(of: storedURL), storedHash)
         XCTAssertEqual(PDFUnlockService.unlock(opened, password: password), .unlocked)
         XCTAssertEqual(try BookImporter.sha256Hex(of: storedURL), storedHash, "解锁只发生在内存中，不修改书库文件")
+    }
+
+    func testReflowMappingKeepsSourceAcrossHyphenAndConversion() throws {
+        let raw = "  读书  \ninter-\nnational\n\n书架"
+        let mapped = try XCTUnwrap(PDFReflowExtractor.mapped(raw, mode: .simplifiedToTraditional))
+        let range = (mapped.renderedText as NSString).range(of: "international")
+        XCTAssertNotEqual(range.location, NSNotFound)
+        let original = mapped.originalRange(forRendered: range)
+        XCTAssertEqual((raw as NSString).substring(with: original), "inter-\nnational")
+        XCTAssertEqual(mapped.renderedRange(forOriginal: original), range)
+        XCTAssertNil(PDFReflowExtractor.mapped("  ", mode: .none))
+    }
+
+    func testGateBackoffAndChapterPatternLimits() {
+        var attempts = VaultAttemptState()
+        let now = Date()
+        for _ in 0..<4 { attempts.recordFailure(now: now) }
+        XCTAssertEqual(attempts.remaining(now: now), 0)
+        attempts.recordFailure(now: now)
+        XCTAssertEqual(attempts.remaining(now: now), 30)
+        XCTAssertEqual(attempts.remaining(now: now.addingTimeInterval(30)), 0)
+        attempts.recordFailure(now: now.addingTimeInterval(30))
+        XCTAssertEqual(attempts.remaining(now: now.addingTimeInterval(30)), 60)
+        XCTAssertNotNil(TXTChapterDetector.validatePattern(String(repeating: "a", count: 513)))
+        XCTAssertNotNil(TXTChapterDetector.validatePattern("(a+)+$"))
     }
 
     func testPDFWhitespaceCropBoundaryCalculationsAndOddEvenPages() throws {

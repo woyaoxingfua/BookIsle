@@ -664,7 +664,17 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
 
     func navigator(_ navigator: Navigator, presentError error: NavigatorError) {}
 
-    func navigator(_ navigator: Navigator, presentExternalURL url: URL) {}
+    func navigator(_ navigator: Navigator, presentExternalURL url: URL) {
+        guard presentedViewController == nil else { return }
+        let web = ["http", "https"].contains(url.scheme?.lowercased() ?? "") && url.host != nil && url.user == nil
+        let alert = UIAlertController(title: web ? "在浏览器中打开外部链接？" : "不支持此链接",
+                                      message: web ? url.absoluteString : "此链接无法在阅读器中打开。", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
+        if web {
+            alert.addAction(UIAlertAction(title: "打开", style: .default) { _ in UIApplication.shared.open(url) })
+        }
+        present(alert, animated: true)
+    }
 
     func navigator(
         _ navigator: Navigator,
@@ -765,6 +775,8 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                let image = Self.image(fromDataURL: dataURL)
             {
                 presentImageZoom(image)
+            } else if let src = body["src"] as? String {
+                Task { [weak self] in await self?.openEmbeddedImage(src) }
             }
         default:
             break
@@ -830,6 +842,28 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             maxWidth: width
         )
         footnoteView?.present()
+    }
+
+    private func openEmbeddedImage(_ src: String) async {
+        // A WebKit URL may have a local server prefix. Only use it to match
+        // a unique local manifest entry. Never fetch the message URL itself.
+        guard let publication, let path = URLComponents(string: src)?.path else { return }
+        let matches = publication.resources.filter { link in
+            guard let parts = URLComponents(string: link.href), parts.scheme == nil, parts.host == nil,
+                  BatchImportService.isSafeArchivePath(parts.path) else { return false }
+            return path == parts.path || path.hasSuffix("/" + parts.path)
+        }
+        let limit: UInt64 = 16 * 1024 * 1024
+        if matches.count == 1, let link = matches.first, let resource = publication.get(link),
+           case let .success(bytes) = await resource.read(range: 0..<(limit + 1)),
+           bytes.count <= limit, let image = UIImage(data: bytes), self.publication === publication,
+           viewIfLoaded?.window != nil {
+            presentImageZoom(image)
+        } else if viewIfLoaded?.window != nil && presentedViewController == nil {
+            let alert = UIAlertController(title: "无法放大图片", message: "书内图片不可用或过大。", preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "知道了", style: .default))
+            present(alert, animated: true)
+        }
     }
 
     private func presentImageZoom(_ image: UIImage) {

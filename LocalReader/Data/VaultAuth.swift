@@ -130,3 +130,62 @@ enum VaultAutoLockPolicy {
         return now.timeIntervalSince(backgroundedAt) >= timeout
     }
 }
+
+struct VaultAttemptState: Codable {
+    var failures = 0
+    var retryAt = Date.distantPast
+
+    mutating func recordFailure(now: Date) {
+        failures = min(9, failures + 1)
+        if failures >= 5 {
+            retryAt = now.addingTimeInterval(min(300, 30 * pow(2, Double(failures - 5))))
+        }
+    }
+
+    func remaining(now: Date) -> Int { Int(max(0, ceil(retryAt.timeIntervalSince(now)))) }
+}
+
+actor VaultGateVerifier {
+    static let shared = VaultGateVerifier()
+    private let account = "gate-attempts-v1"
+    private var state: VaultAttemptState?
+    private var testGate: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        let args = ProcessInfo.processInfo.arguments
+        return args.contains("-uiTestReset") && args.contains("-uiTestVaultTimeout")
+        #else
+        return false
+        #endif
+    }
+    private var lastSearch = Date.distantPast
+    enum Result { case success, failed(Int), unavailable }
+
+    func verify(_ pin: String, config: VaultAuthConfig) -> Result {
+        do {
+            if !testGate, state == nil, let stored = try VaultKeychain.loadData(account: account) {
+                state = try JSONDecoder().decode(VaultAttemptState.self, from: stored)
+            }
+            var current = state ?? VaultAttemptState()
+            let wait = current.remaining(now: Date())
+            if wait > 0 { return .failed(wait) }
+            let ok = VaultAuthService.verifyPIN(pin, config: config)
+            if ok { current = VaultAttemptState() } else { current.recordFailure(now: Date()) }
+            state = current
+            if !testGate { try VaultKeychain.saveData(JSONEncoder().encode(current), account: account) }
+            return ok ? .success : .failed(current.remaining(now: Date()))
+        } catch { return .unavailable }
+    }
+
+    // Search text is also ordinary input. Rate limit checks without counting
+    // every partial search as a failed PIN or locking out a legitimate reader.
+    func matchesSearch(_ text: String) async -> Bool {
+        guard text.count >= VaultAuthService.minPassphraseLength, text.utf8.count <= 4096 else { return false }
+        let delay = lastSearch.addingTimeInterval(0.5).timeIntervalSinceNow
+        if delay > 0 {
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return false }
+        }
+        lastSearch = Date()
+        return VaultAuthService.verifyConfiguredPassphrase(text)
+    }
+}

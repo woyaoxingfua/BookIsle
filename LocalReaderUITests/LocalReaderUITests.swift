@@ -32,7 +32,31 @@ final class LocalReaderUITests: XCTestCase {
 
     private func tap(_ element: XCUIElement, timeout: TimeInterval = 6) {
         XCTAssertTrue(element.waitForExistence(timeout: timeout), "元素不存在：\(element)")
-        element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        guard element.wait(for: \.isHittable, toEqual: true, timeout: timeout) else {
+            return XCTFail("元素不可点击：\(element)")
+        }
+        element.tap()
+    }
+
+    private func tapShelfItem(_ item: XCUIElement) {
+        guard item.waitForExistence(timeout: 20) else { return XCTFail("找不到书架元素：\(item)") }
+        let tab = app.tabBars.firstMatch
+        let navigation = app.navigationBars.firstMatch
+        for _ in 0..<5 {
+            let screen = app.frame
+            let top = max(screen.minY + 64, navigation.exists ? navigation.frame.maxY : screen.minY) + 4
+            let bottom = (tab.exists ? tab.frame.minY : screen.maxY - 34) - 4
+            let y = item.frame.midY
+            if y >= top && y <= bottom {
+                tap(item)
+                return
+            }
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            let distance = min(screen.height * 0.32, abs(y - (top + bottom) / 2))
+            let end = start.withOffset(CGVector(dx: 0, dy: y < top ? distance : -distance))
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.15)
+        }
+        XCTFail("书架元素仍被遮挡：\(item)")
     }
 
     private func waitForDisappearance(_ element: XCUIElement, timeout: TimeInterval = 6) {
@@ -45,13 +69,7 @@ final class LocalReaderUITests: XCTestCase {
 
     private func openBook(_ format: String) {
         let card = element("book-\(format)")
-        XCTAssertTrue(card.waitForExistence(timeout: 20), "找不到 \(format) 示例书")
-        let tabBar = app.tabBars.firstMatch
-        for _ in 0..<2 where tabBar.exists && card.frame.maxY > tabBar.frame.minY - 8 {
-            app.swipeUp()
-            usleep(250_000)
-        }
-        tap(card, timeout: 4)
+        tapShelfItem(card)
         XCTAssertTrue(element("reader-close").waitForExistence(timeout: 15), "阅读器未打开")
         XCTAssertTrue(element("reader-progress-label").waitForExistence(timeout: 8), "阅读器未显示阅读进度")
         XCTAssertFalse(element("reader-swipe-dismiss").exists)
@@ -225,7 +243,7 @@ final class LocalReaderUITests: XCTestCase {
 
     private func openBookInfo(_ format: String) {
         let menu = element("book-menu-\(format)")
-        tap(menu, timeout: 6)
+        tapShelfItem(menu)
         let infoButton = app.buttons["书籍信息"].firstMatch
         tap(infoButton, timeout: 5)
         XCTAssertTrue(app.navigationBars["书籍信息"].waitForExistence(timeout: 6), "书籍信息页未打开")
@@ -338,7 +356,14 @@ final class LocalReaderUITests: XCTestCase {
         XCTAssertTrue(app.buttons["导出整库备份"].firstMatch.exists)
         XCTAssertTrue(app.buttons["恢复整库备份…"].firstMatch.exists)
         XCTAssertTrue(app.staticTexts["读书笔记"].firstMatch.waitForExistence(timeout: 5), "设置页缺少读书笔记标题")
-        XCTAssertTrue(app.buttons["导出全部书签与笔记"].firstMatch.exists, "设置页缺少导出全部书签与笔记按钮")
+        let exportNotes = app.buttons["settings-export-notes"].firstMatch
+        for _ in 0..<3 {
+            if exportNotes.exists && exportNotes.isHittable { break }
+            app.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(exportNotes.waitForExistence(timeout: 5), "设置页缺少导出全部书签与笔记按钮")
+        XCTAssertEqual(exportNotes.label, "导出全部书签与笔记")
+        XCTAssertTrue(exportNotes.isHittable)
         let shelfTab = app.tabBars.buttons["书架"]
         if shelfTab.exists {
             shelfTab.tap()
@@ -419,7 +444,7 @@ final class LocalReaderUITests: XCTestCase {
     func testCoverPreviewCancelAndApply() {
         XCTAssertTrue(element("book-txt").waitForExistence(timeout: 24))
         for apply in [false, true] {
-            tap(element("book-menu-txt"))
+            tapShelfItem(element("book-menu-txt"))
             tap(app.buttons["更换封面"].firstMatch)
             tap(element("cover-editor-next"))
             if apply {
@@ -504,7 +529,14 @@ final class LocalReaderUITests: XCTestCase {
         try checkColumns()
         app.swipeDown()
         try checkColumns()
-        tap(element("book-menu-txt"))
+        // The gallery has many identical identifiers. Pick a fully visible
+        // menu near the middle instead of firstMatch on a recycled grid cell.
+        let screen = app.frame
+        let safe = screen.insetBy(dx: 4, dy: screen.height * 0.2)
+        let menus = app.buttons.matching(identifier: "book-menu-txt").allElementsBoundByIndex
+        let menu = try XCTUnwrap(menus.first { safe.contains($0.frame) && $0.isHittable })
+        XCTAssertTrue(safe.contains(menu.frame))
+        menu.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         tap(app.buttons["导出本书与阅读数据"].firstMatch)
         XCTAssertTrue(element("transfer-export-mode").waitForExistence(timeout: 8))
     }
@@ -528,7 +560,7 @@ final class LocalReaderUITests: XCTestCase {
 
     func testBookExportChoices() {
         XCTAssertTrue(element("book-txt").waitForExistence(timeout: 25))
-        tap(element("book-menu-txt"))
+        tapShelfItem(element("book-menu-txt"))
         tap(app.buttons["书籍信息"].firstMatch)
         let transferBtn = element("book-detail-transfer")
         for _ in 0..<3 where !transferBtn.exists || !transferBtn.isHittable {
@@ -553,7 +585,7 @@ final class LocalReaderUITests: XCTestCase {
 
     func testTXTRevisionConfirmation() {
         XCTAssertTrue(element("book-txt").waitForExistence(timeout: 25))
-        tap(element("book-menu-txt"))
+        tapShelfItem(element("book-menu-txt"))
         tap(app.buttons["书籍信息"].firstMatch)
         let pick = element("txt-revision-pick")
         func revealAndTap(_ button: XCUIElement) {
@@ -653,7 +685,7 @@ final class LocalReaderUITests: XCTestCase {
         sleep(1)
         captureScreenshot(named: "shelf-grid")
 
-        tap(element("book-menu-txt"))
+        tapShelfItem(element("book-menu-txt"))
         tap(app.buttons["更换封面"].firstMatch)
         XCTAssertTrue(element("cover-editor-next").waitForExistence(timeout: 12))
         sleep(2)

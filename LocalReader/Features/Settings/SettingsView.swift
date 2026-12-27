@@ -75,7 +75,7 @@ struct SettingsView: View {
                     if env.isPrivateMode {
                         Toggle("同时备份普通书库", isOn: $includeNormal)
                             .accessibilityIdentifier("settings-backup-include-normal")
-                        SecureField("独立备份口令（至少 4 个字符）", text: $backupPassphrase)
+                        SecureField("独立备份口令（至少 10 个字符）", text: $backupPassphrase)
                             .textContentType(.newPassword)
                         SecureField("再次输入独立备份口令", text: $backupPassphraseConfirm)
                             .textContentType(.newPassword)
@@ -241,7 +241,7 @@ struct SettingsView: View {
                 }
             }
             .task {
-                if let incomingBackup { await inspect(incomingBackup) }
+                if !isEmbeddedTab, let incomingBackup { await inspect(incomingBackup) }
             }
             .task(id: env.annotationRevision) {
                 annotationCount = (try? env.database.totalAnnotationCount()) ?? 0
@@ -446,8 +446,8 @@ struct SettingsView: View {
     private func startExportBackup() {
         let origin = env.vaultSessionID
         if origin != nil {
-            guard backupPassphrase.count >= 4 else {
-                localMessage = "请设置至少 4 个字符的独立口令。"
+            guard PrivateVaultBackup.acceptsNewPassphrase(backupPassphrase) else {
+                localMessage = "独立备份口令至少需要 10 个字符，首尾空白不计入长度。"
                 return
             }
             guard backupPassphrase == backupPassphraseConfirm else {
@@ -483,14 +483,22 @@ struct SettingsView: View {
     }
 
     private func exportAllNotes() {
-        do {
-            if let url = try NotesExportService.exportLibrary(database: env.database) {
-                activeSheet = .share(url)
-            } else {
-                localMessage = "还没有可导出的书签或笔记。"
+        let owner = env.database
+        let origin = env.vaultSessionID
+        Task {
+            do {
+                let url = try await Task.detached(priority: .userInitiated) {
+                    try NotesExportService.exportLibrary(database: owner)
+                }.value
+                guard owner === env.database, origin == env.vaultSessionID else {
+                    if let url { try? FileManager.default.removeItem(at: url) }
+                    return
+                }
+                if let url { activeSheet = .share(url) }
+                else { localMessage = "还没有可导出的书签或笔记。" }
+            } catch {
+                if owner === env.database { localMessage = "导出读书笔记失败，请检查可用空间。" }
             }
-        } catch {
-            localMessage = "导出读书笔记失败：\(error.localizedDescription)"
         }
     }
 }

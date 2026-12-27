@@ -106,7 +106,8 @@ final class Reader180Tests: XCTestCase {
         let importer = BookImporter(paths: paths, database: db)
         let txtURL = root.appendingPathComponent("跳过索引.txt")
         try Data("第一章\n正文内容。".utf8).write(to: txtURL)
-        _ = try await importer.importFile(at: txtURL, buildSearchIndex: false)
+        let imported = try await importer.importFile(at: txtURL, buildSearchIndex: false)
+        XCTAssertFalse(try db.shouldIndex(imported.id))
 
         XCTAssertEqual(try db.searchSegmentCount(), 0)
         XCTAssertEqual(try db.bookCount(), 1)

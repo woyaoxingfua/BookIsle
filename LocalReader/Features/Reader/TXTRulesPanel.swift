@@ -163,11 +163,15 @@ struct TXTRulesPanel: View {
                 }
 
                 Button {
-                    env.updateChapterRuleConfig(chapterConfig)
-                    appliedNotice = true
+                    let requested = chapterConfig
+                    Task {
+                        let success = await env.applyChapterRule(requested, to: book)
+                        appliedNotice = success && requested == chapterConfig
+                    }
                 } label: {
                     Label("应用分章设置", systemImage: "checkmark.circle")
                 }
+                .disabled(env.isLibraryBusy || sourceText == nil || (chapterConfig.mode == .custom && TXTChapterDetector.validatePattern(chapterConfig.customPattern) != nil))
                 .accessibilityIdentifier("txt-chapter-apply")
 
                 if appliedNotice {
@@ -242,7 +246,7 @@ struct TXTRulesPanel: View {
             previewTask?.cancel()
             if !didLoadChapterConfig {
                 didLoadChapterConfig = true
-                chapterConfig = env.txtRules.chapter.clamped()
+                chapterConfig = env.chapterConfig(for: book.id)
             }
             await loadSourceTextIfNeeded()
             schedulePreview()
@@ -420,9 +424,11 @@ struct TXTRulesPanel: View {
         previewTask = Task {
             try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled else { return }
-            let result = await Task.detached(priority: .userInitiated) {
+            let worker = Task.detached(priority: .userInitiated) {
                 TXTChapterDetector.detect(in: sourceText, config: config)
-            }.value
+            }
+            let result = await withTaskCancellationHandler(operation: { await worker.value },
+                                                           onCancel: { worker.cancel() })
             guard !Task.isCancelled else { return }
             previewResult = result
         }

@@ -130,7 +130,7 @@ enum BookTransferArchive {
         }
     }
 
-    private actor Sink {
+    actor Sink {
         private let handle: FileHandle
         private var remaining: UInt64
 
@@ -153,6 +153,37 @@ enum BookTransferArchive {
         }
 
         func abort() { try? handle.close() }
+    }
+
+    // Each caller reserves the declared size against its archive budget.
+    // Enforce that reservation on every output chunk before writing it.
+    static func extractChecked(_ archive: Archive, _ entry: Entry, to url: URL) async throws {
+        try Task.checkCancellation()
+        guard entry.type == .file else { throw Failure.invalid }
+        try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let sink = try Sink(url: url, size: entry.uncompressedSize)
+        do {
+            let checksum = try await archive.extract(entry) { bytes in
+                try await sink.consume(bytes)
+            }
+            try Task.checkCancellation()
+            try await sink.finish()
+            guard checksum == entry.checksum else { throw Failure.checksum }
+        } catch {
+            await sink.abort()
+            try? fm.removeItem(at: url)
+            throw error
+        }
+    }
+
+    static func extractBackupFile(_ archive: Archive, _ entry: Entry, to url: URL) async throws {
+        do {
+            try await extractChecked(archive, entry, to: url)
+        } catch Failure.limit {
+            throw LibraryError.invalidBackup("归档实际大小超出限制")
+        } catch is Failure {
+            throw LibraryError.invalidBackup("归档条目校验失败")
+        }
     }
 
     static func unpack(_ archiveURL: URL, into destination: URL) async throws -> [String] {
@@ -183,18 +214,7 @@ enum BookTransferArchive {
                 try Task.checkCancellation()
                 let url = root.appendingPathComponent(entry.path).standardizedFileURL
                 guard url.path.hasPrefix(root.path + "/") else { throw Failure.invalid }
-                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let sink = try Sink(url: url, size: entry.uncompressedSize)
-                do {
-                    let checksum = try await archive.extract(entry) { bytes in
-                        try await sink.consume(bytes)
-                    }
-                    try await sink.finish()
-                    guard checksum == entry.checksum else { throw Failure.checksum }
-                } catch {
-                    await sink.abort()
-                    throw error
-                }
+                try await extractChecked(archive, entry, to: url)
             }
             try Task.checkCancellation()
             complete = true

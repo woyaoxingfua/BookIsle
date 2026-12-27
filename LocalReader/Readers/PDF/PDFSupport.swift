@@ -83,6 +83,28 @@ enum PDFCropCalculator {
     }
 }
 
+// Use a separate document so bitmap rendering never touches PDFView's pages.
+actor PDFCropWorker {
+    private let document: PDFDocument
+    init?(url: URL, password: String?) {
+        guard let copy = PDFDocument(url: url) else { return nil }
+        if copy.isLocked {
+            guard let password, copy.unlock(withPassword: password) else { return nil }
+        }
+        document = copy
+    }
+
+    func crop(_ index: Int) -> PDFRect? {
+        autoreleasepool {
+            guard !Task.isCancelled, let page = document.page(at: index) else { return nil }
+            let media = page.bounds(for: .mediaBox)
+            return PDFCropCalculator.normalizedCropRect(
+                pageSize: media.size, contentBounds: PDFAutoCropService.contentBounds(of: page, mediaBox: media),
+                paddingPoints: PDFCropCalculator.defaultPaddingPoints)
+        }
+    }
+}
+
 enum PDFAutoCropService {
     /// Analyzes each page independently so odd and even pages can have
     /// different crop rectangles (common for facing-page scans).
@@ -113,6 +135,7 @@ enum PDFAutoCropService {
         let renderWidth: CGFloat = 180
         let scale = renderWidth / mediaBox.width
         let pixelWidth = max(1, Int(renderWidth.rounded()))
+        guard (mediaBox.height * scale).isFinite, mediaBox.height * scale <= 8192 else { return nil }
         let pixelHeight = max(1, Int((mediaBox.height * scale).rounded()))
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -244,6 +267,29 @@ enum PDFReflowExtractor {
         }
         flush()
         return paragraphs.isEmpty ? emptyPlaceholder : paragraphs.joined(separator: "\n\n")
+    }
+
+    static func mapped(_ raw: String, mode: ChineseConversionMode) -> SanitizedTXT? {
+        let text = extractCleanText(from: raw)
+        guard !raw.isEmpty, text != emptyPlaceholder else { return nil }
+        // Cleaning removes whitespace and line-end hyphens and inserts separators.
+        // Match non-whitespace UTF-16 units in order, never search by quote alone.
+        let source = Array(raw.utf16)
+        var offsets: [Int] = []
+        var cursor = 0
+        for unit in text.utf16 {
+            if let scalar = UnicodeScalar(unit), CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                offsets.append(cursor)
+                continue
+            }
+            while cursor < source.count && source[cursor] != unit { cursor += 1 }
+            guard cursor < source.count else { return nil }
+            offsets.append(cursor)
+            cursor += 1
+        }
+        offsets.append(cursor)
+        let (converted, map) = ChineseVariantConverter.convertPreservingMap(text, mode: mode, currentMap: offsets)
+        return SanitizedTXT(originalText: raw, renderedText: converted, originalMap: map, isIdentity: false)
     }
 
     static func extractCleanText(from page: PDFPage) -> String {

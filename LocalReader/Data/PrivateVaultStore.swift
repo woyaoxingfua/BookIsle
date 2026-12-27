@@ -23,16 +23,76 @@ final class PrivateVaultSession: @unchecked Sendable {
     }
 
     private let snapshotLock = NSLock()
+    private var persistedChanges: Int?
+    private struct SnapshotIdentity: Equatable {
+        let inode: UInt64
+        let size: UInt64
+        let modified: Date
+
+        init?(_ url: URL) {
+            guard let info = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  info[.type] as? FileAttributeType == .typeRegular,
+                  let inode = info[.systemFileNumber] as? NSNumber,
+                  let size = info[.size] as? NSNumber, size.uint64Value > 0,
+                  let modified = info[.modificationDate] as? Date else { return nil }
+            self.inode = inode.uint64Value
+            self.size = size.uint64Value
+            self.modified = modified
+        }
+    }
+    private var persistedIdentity: SnapshotIdentity?
+    private var closed = false
+    private let generationLock = NSLock()
+    private var backgroundGeneration = 0
+
+    // Invalidate any queued writes from an old session before copying it.
+    func persistInBackground(generation: Int) throws {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        guard !closed, generation == writeGeneration else { return }
+        try persistLocked()
+    }
+
+    func invalidateBackgroundWrites() {
+        snapshotLock.lock()
+        advanceGeneration()
+        snapshotLock.unlock()
+    }
+
+    private func advanceGeneration() {
+        generationLock.lock()
+        backgroundGeneration &+= 1
+        generationLock.unlock()
+    }
+
+    var writeGeneration: Int {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return backgroundGeneration
+    }
 
     func persist() throws {
         snapshotLock.lock()
         defer { snapshotLock.unlock() }
+        guard !closed else { throw TXTRevisionError.expired }
+        try persistLocked()
+    }
+
+    private func persistLocked() throws {
+        // Read before snapshotting. A later transaction must remain dirty even
+        // if it commits during encryption. Failed saves never advance the marker.
+        let changes = try database.dbQueue.read { $0.totalChangesCount }
+        if persistedChanges == changes, let persistedIdentity,
+           persistedIdentity == SnapshotIdentity(store.encryptedDatabaseURL) { return }
         try store.persist(database: database, sessionDirectory: directory)
+        persistedIdentity = SnapshotIdentity(store.encryptedDatabaseURL)
+        persistedChanges = changes
     }
 
     func decryptedBookURL(for book: Book) throws -> URL {
         lock.lock()
         defer { lock.unlock() }
+        guard !closed else { throw TXTRevisionError.expired }
         // 按 fileName 索引，避免永久替换等换盘操作后仍命中同 book.id 的旧明文缓存。
         if let cached = decryptedFiles[book.fileName], FileManager.default.fileExists(atPath: cached.path) {
             return cached
@@ -82,6 +142,7 @@ final class PrivateVaultSession: @unchecked Sendable {
     func snapshotDatabase(to destination: URL) throws {
         snapshotLock.lock()
         defer { snapshotLock.unlock() }
+        advanceGeneration()
         try database.snapshot(to: destination)
     }
 
@@ -95,6 +156,12 @@ final class PrivateVaultSession: @unchecked Sendable {
     }
 
     func closeAndCleanup() {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        guard !closed else { return }
+        lock.lock()
+        closed = true
+        defer { lock.unlock() }
         try? database.close()
         try? FileManager.default.removeItem(at: directory)
     }
@@ -253,11 +320,12 @@ final class PrivateVaultStore: @unchecked Sendable {
         bookId: String,
         normalDatabase: AppDatabase,
         normalPaths: LibraryPaths,
-        activeSession: PrivateVaultSession? = nil
+        activeSession: PrivateVaultSession? = nil,
+        rules: [TXTRenderRule]? = nil
     ) throws -> Book {
         let session = try activeSession ?? openSession()
         defer { if activeSession == nil { session.closeAndCleanup() } }
-        let item = try stageMove(bookId, normalDatabase, normalPaths, session)
+        let item = try stageMove(bookId, normalDatabase, normalPaths, session, rules)
         try commitMoves([item], normalDatabase, normalPaths, session)
         return item.moved
     }
@@ -266,6 +334,7 @@ final class PrivateVaultStore: @unchecked Sendable {
 
     func moveBatch(_ books: [Book], from database: AppDatabase, paths: LibraryPaths,
                    activeSession: PrivateVaultSession?,
+                   rules: [String: [TXTRenderRule]] = [:],
                    progress: @MainActor @Sendable (Int) -> Bool) async throws -> (ids: [String], errors: [String]) {
         let session = try activeSession ?? openSession()
         defer { if activeSession == nil { session.closeAndCleanup() } }
@@ -275,7 +344,7 @@ final class PrivateVaultStore: @unchecked Sendable {
         for (index, book) in books.enumerated() {
             guard await progress(index) else { break }
             do {
-                let item = try autoreleasepool { try stageMove(book.id, database, paths, session) }
+                let item = try autoreleasepool { try stageMove(book.id, database, paths, session, rules[book.id]) }
                 staged.append(item)
             } catch { failures.append("\(book.title)：\(error.localizedDescription)") }
         }
@@ -311,7 +380,8 @@ final class PrivateVaultStore: @unchecked Sendable {
     }
 
     private func stageMove(_ bookId: String, _ normalDatabase: AppDatabase,
-                           _ normalPaths: LibraryPaths, _ session: PrivateVaultSession) throws -> StagedMove {
+                           _ normalPaths: LibraryPaths, _ session: PrivateVaultSession,
+                           _ rules: [TXTRenderRule]?) throws -> StagedMove {
         guard session.store === self else { throw LibraryError.privateVault("会话已失效") }
         guard let bundle = try normalDatabase.exportBookBundle(id: bookId) else {
             throw LibraryError.privateVault("书籍不存在")
@@ -362,7 +432,7 @@ final class PrivateVaultStore: @unchecked Sendable {
                 highlights: bundle.highlights,
                 segments: bundle.segments,
                 txtIndexData: try transferIndex(bundle, from: normalDatabase, url: plainURL),
-                tags: bundle.tags
+                tags: bundle.tags, chapterRule: bundle.chapterRule, indexEnabled: bundle.indexEnabled, privateRules: rules
             )
             try session.database.insertBookBundle(movedBundle)
             return (sourceBook, movedBook)
@@ -434,7 +504,7 @@ final class PrivateVaultStore: @unchecked Sendable {
             highlights: bundle.highlights,
             segments: bundle.segments,
             txtIndexData: nil,
-            tags: bundle.tags
+            tags: bundle.tags, chapterRule: bundle.chapterRule, indexEnabled: bundle.indexEnabled
         )
         do {
             movedBundle.txtIndexData = try transferIndex(bundle, from: session.database, url: canonicalURL)

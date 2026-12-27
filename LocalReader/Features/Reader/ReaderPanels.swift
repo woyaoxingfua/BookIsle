@@ -1121,11 +1121,8 @@ private struct AppearancePanel: View {
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                                             .fill(theme.swiftUIBackground)
-                                        if let url = env.themeBackgroundImageURL(for: theme),
-                                           let img = UIImage(contentsOfFile: url.path) {
-                                            Image(uiImage: img)
-                                                .resizable()
-                                                .scaledToFill()
+                                        if let url = env.themeBackgroundImageURL(for: theme) {
+                                            ThemeThumbnail(url: url)
                                                 .opacity(theme.backgroundImageOpacity)
                                         }
                                         Text("Aa")
@@ -1481,6 +1478,33 @@ struct HighlightEditorView: View {
 }
 
 
+private struct ThemeThumbnail: View {
+    let url: URL
+    @State private var image: UIImage?
+    private static let cache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 20
+        return cache
+    }()
+
+    var body: some View {
+        Color.clear.overlay {
+            if let image { Image(uiImage: image).resizable().scaledToFill() }
+        }
+        .task(id: url) {
+            image = Self.cache.object(forKey: url as NSURL)
+            guard image == nil else { return }
+            let source = url
+            let thumb = await Task.detached(priority: .utility) {
+                UIImage(contentsOfFile: source.path)?.preparingThumbnail(of: CGSize(width: 540, height: 360))
+            }.value
+            guard !Task.isCancelled, let thumb else { return }
+            Self.cache.setObject(thumb, forKey: source as NSURL)
+            image = thumb
+        }
+    }
+}
+
 private struct CustomThemeEditorSheet: View {
     @EnvironmentObject private var env: AppEnvironment
     @Environment(\.dismiss) private var dismiss
@@ -1502,11 +1526,8 @@ private struct CustomThemeEditorSheet: View {
         _backgroundImageOpacity = State(initialValue: initialTheme.backgroundImageOpacity)
     }
 
-    private var previewImage: UIImage? {
-        guard let name = backgroundImageName, LibraryPaths.isSafeFileName(name) else { return nil }
-        let url = env.paths.themesDir.appendingPathComponent(name)
-        return UIImage(contentsOfFile: url.path)
-    }
+    @State private var imageTask: Task<Void, Never>?
+    @State private var draftImages = Set<String>()
 
     var body: some View {
         NavigationStack {
@@ -1515,10 +1536,8 @@ private struct CustomThemeEditorSheet: View {
                     ZStack {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(backgroundColor)
-                        if let img = previewImage {
-                            Image(uiImage: img)
-                                .resizable()
-                                .scaledToFill()
+                        if let name = backgroundImageName, LibraryPaths.isSafeFileName(name) {
+                            ThemeThumbnail(url: env.paths.themesDir.appendingPathComponent(name))
                                 .opacity(backgroundImageOpacity)
                         }
                         VStack(alignment: .leading, spacing: 6) {
@@ -1588,9 +1607,30 @@ private struct CustomThemeEditorSheet: View {
                 }
             }
             .fileImporter(isPresented: $showImagePicker, allowedContentTypes: [.image]) { result in
-                if case let .success(url) = result,
-                   let fileName = env.importThemeBackgroundImage(from: url) {
-                    backgroundImageName = fileName
+                guard case .success(let url) = result else { return }
+                let folder = env.paths.themesDir
+                imageTask?.cancel()
+                imageTask = Task {
+                    do {
+                        let name = try await Task.detached(priority: .userInitiated) {
+                            try CustomThemeStore.importBackgroundImage(from: url, into: folder)
+                        }.value
+                        guard !Task.isCancelled else {
+                            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+                            return
+                        }
+                        draftImages.insert(name)
+                        backgroundImageName = name
+                    } catch {
+                        if !Task.isCancelled { env.alertMessage = "无法导入背景图片。" }
+                    }
+                }
+            }
+            .onDisappear {
+                imageTask?.cancel()
+                let kept = Set(env.customThemes.compactMap(\.backgroundImageName))
+                for name in draftImages.subtracting(kept) where LibraryPaths.isSafeFileName(name) {
+                    try? FileManager.default.removeItem(at: env.paths.themesDir.appendingPathComponent(name))
                 }
             }
         }

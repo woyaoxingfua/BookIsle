@@ -95,6 +95,7 @@ struct ReaderContainerView: View {
     @StateObject private var center = ReaderCommandCenter()
     @State private var resolvedLocator: ReadingLocator?
     @State private var txtIndex: TXTBlockIndex?
+    @State private var activeChapterConfig = TXTChapterRuleConfig.default
     @State private var txtChapters: [TXTChapter] = []
     @State private var preparedFileName: String?
     @State private var readerFileURL: URL?
@@ -243,6 +244,11 @@ struct ReaderContainerView: View {
                 cachedCustomThemeImage = nil
             }
         }
+        .onChange(of: env.rulesRevision) { _, _ in
+            guard book?.format == .txt else { return }
+            activeChapterConfig = env.chapterConfig(for: bookId)
+            txtChapters = (try? env.database.chapters(bookId: bookId)) ?? txtChapters
+        }
         .onChange(of: env.annotationRevision) { _, _ in
             reloadAnnotations()
         }
@@ -321,7 +327,7 @@ struct ReaderContainerView: View {
                     initialLocator: resolvedLocator,
                     preferences: env.preferences,
                     center: center,
-                    chapterConfig: env.txtRules.chapter,
+                    chapterConfig: activeChapterConfig,
                     renderRules: env.effectiveRenderRules(for: bookId),
                     fontManager: env.fontManager,
                     customTheme: env.activeCustomTheme,
@@ -384,8 +390,10 @@ struct ReaderContainerView: View {
             hasReachedBookEnd = false
         }
         do {
-            readerFileURL = try env.readerFileURL(for: book)
-        } catch {
+            readerFileURL = try await env.prepareReaderFile(for: book)
+        } catch is CancellationError { return }
+        catch TXTRevisionError.expired { return }
+        catch {
             env.alertMessage = "打开书籍失败：\(error.localizedDescription)"
             return
         }
@@ -396,6 +404,7 @@ struct ReaderContainerView: View {
         }
         if book.format == .txt {
             let owner = env.database
+            activeChapterConfig = env.chapterConfig(for: bookId)
             txtChapters = (try? owner.chapters(bookId: bookId)) ?? []
             guard let url = readerFileURL else { return }
             txtIndex = await env.prepareTXTIndex(for: book, url: url, chapters: txtChapters)

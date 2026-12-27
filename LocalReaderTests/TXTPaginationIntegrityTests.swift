@@ -51,20 +51,22 @@ final class TXTPaginationIntegrityTests: XCTestCase {
         preferences: ReaderPreferences,
         safeArea: UIEdgeInsets = UIEdgeInsets(top: 59, left: 0, bottom: 34, right: 0),
         size: CGSize = CGSize(width: 393, height: 852),
+        initialLocator: ReadingLocator? = nil,
+        renderRules: [TXTRenderRule] = [],
         blockIndex: TXTBlockIndex? = nil
     ) -> (TXTReaderViewController, UIWindow) {
         let center = ReaderCommandCenter()
         let vc = TXTReaderViewController(
             fileURL: url,
             chapters: chapters,
-            initialLocator: nil,
+            initialLocator: initialLocator,
             preferences: preferences,
             center: center,
             onProgress: { _, _, _, _ in },
             onSelection: { _ in },
             onToggleChrome: {},
             chapterConfig: .default,
-            renderRules: [],
+            renderRules: renderRules,
             fontManager: nil,
             blockIndex: blockIndex
         )
@@ -189,6 +191,41 @@ final class TXTPaginationIntegrityTests: XCTestCase {
         XCTAssertTrue(clippedFindings.isEmpty, "分页存在被 UITextView 丢弃或裁切的文字：\n\(clippedFindings.joined(separator: "\n"))")
     }
 
+    func testSingleStepIntoTailExtendsWindowAndRestoresPosition() throws {
+        let paragraph = "沿着小路向前走，穿过竹林就能看见远处的石桥。\n"
+        let text = "第1章 长路\n" + String(repeating: paragraph, count: 2000)
+        let data = Data(text.utf8)
+        let url = try makeTempTXT(name: "tail-step", content: text)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let parsed = try TXTParser.parse(data: data, fileName: "tail-step.txt")
+        let length = (text as NSString).length
+        let cuts = Array(stride(from: 0, to: length, by: 1600)) + [length]
+        let index = TXTBlockIndex(cuts: cuts.map {
+            TXTBlockIndex.Cut(byte: (text as NSString).substring(to: $0).utf8.count, utf16: $0)
+        })
+        var prefs = ReaderPreferences()
+        prefs.pageTurnMode = .instant
+        let (vc, window) = makeController(url: url, chapters: parsed.chapters, preferences: prefs, blockIndex: index)
+        defer { window.isHidden = true }
+        waitForCondition { !vc.debugPending && vc.debugPageCount >= 2 }
+        let first = vc.debugWindow
+        XCTAssertEqual(NSMaxRange(first), cuts[1])
+        for _ in 0..<max(0, vc.debugPageCount - 2) { vc.debugTurnPage(by: 1) }
+        let before = try XCTUnwrap(vc.debugCurrentPageRange)
+        vc.debugTurnPage(by: 1)
+        waitForCondition { !vc.debugPending && NSMaxRange(vc.debugWindow) > NSMaxRange(first) }
+        let after = try XCTUnwrap(vc.debugCurrentPageRange)
+        XCTAssertEqual(after.location, NSMaxRange(before))
+        let saved = try XCTUnwrap(vc.debugCurrentLocator)
+        vc.debugTurnPage(by: -1)
+        XCTAssertEqual(vc.debugCurrentPageRange, before)
+        let (reopened, secondWindow) = makeController(
+            url: url, chapters: parsed.chapters, preferences: prefs, initialLocator: saved, blockIndex: index
+        )
+        defer { secondWindow.isHidden = true }
+        waitForCondition { !reopened.debugPending && reopened.debugCurrentPageRange == after }
+    }
+
     func testLargeWindowedTXTPaginationAcrossWindowsHasNoGapsOrClipping() throws {
         let text = makeLargeNovelText(chapters: 40)
         let data = Data(text.utf8)
@@ -254,6 +291,137 @@ final class TXTPaginationIntegrityTests: XCTestCase {
 
         XCTAssertGreaterThan(visitedWindows.count, 1, "应跨越至少 2 个窗口")
         XCTAssertEqual(cursor, totalLen, "翻阅全部窗口后应精确覆盖原文末尾")
+    }
+
+    func testScreenshotLikeChapterDoesNotBreakAfterOnlyTwoParagraphs() throws {
+        let tail = (1...20).map {
+            "后续第\($0)段：弟子们沿着练功坪四散开来，远处竹林随风摇动，众人仍在议论刚才那场比试。"
+        }.joined(separator: "\n")
+        let text = """
+        第2章 调戏
+        他沿着石阶往下走，没走多远就听见前方传来一阵嘈杂声。转过一片竹林，眼前豁然开朗——练功坪上围了一圈弟子，中央站着一男一女。
+        男的是个身形颀长、面容俊朗的年轻人，腰间佩着一柄窄刃长剑，眉宇间自有一股傲气。
+        女的身量娇小，一袭粉白相间的长裙，裙摆绣着灵动的蝶纹，两条腿并得很拢，站姿比平日端庄了许多。
+        不是苏小柒又是谁。
+        她今天换了一身打扮，长发半挽半散，鬓边别了一朵淡粉色的绒花，唇上似乎还点了薄薄的胭脂，整个人看上去娇艳欲滴，一副精心修饰过的模样。
+        只是眼眶还微微泛着红，不仔细看倒也不太明显。
+        她正仰着脸对那男弟子说话，嘴角挂着甜甜的笑意，语气却是一贯的刁钻：
+        “李师弟，你的剑招虽然好看，但实用价值不高哦，我刚才数了，你至少有四处破绽，要是生死相搏，第四招的时候你就已经躺下了。”
+        周围响起一阵压抑的笑声。
+        李姓男弟子脸上有些挂不住，但面对苏小柒又不好发作，只能干笑两声：
+        “苏师姐眼力果然厉害，改日再向你请教。”
+        \(tail)
+        """
+        let url = try makeTempTXT(name: "screenshot-density", content: text)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let parsed = try TXTParser.parse(data: Data(text.utf8), fileName: "screenshot.txt")
+
+        var prefs = ReaderPreferences()
+        prefs.pageTurnMode = .instant
+        prefs.fontSize = 20
+        prefs.lineSpacing = 8
+        prefs.paragraphSpacing = 12
+        prefs.horizontalPadding = 22
+        prefs.showReaderHeader = true
+        prefs.showReaderFooter = true
+
+        let (vc, window) = makeController(url: url, chapters: parsed.chapters, preferences: prefs)
+        defer { window.isHidden = true }
+        waitForCondition { vc.debugPageCount > 1 }
+        XCTAssertGreaterThan(vc.debugPageCount, 1)
+
+        let firstPage = try XCTUnwrap(pagedTextView(in: vc)?.text)
+        XCTAssertTrue(
+            firstPage.contains("女的身量娇小"),
+            "同章正文不应在只有前两段时提前跳页，后续段落应继续填满可用空间。实际第一页：\n\(firstPage)"
+        )
+
+        let preceding = (1...2400).map {
+            "前章第\($0)段：旧路沿着山坡蜿蜒向前，行人停下脚步，回头望向远处的灯火与城墙。"
+        }.joined(separator: "\n")
+        let largeText = "第1章 前章\n" + preceding + "\n" + text
+        let largeData = Data(largeText.utf8)
+        XCTAssertGreaterThan(largeData.count, 96 * 1024)
+        let largeURL = try makeTempTXT(name: "screenshot-density-windowed", content: largeText)
+        defer { try? FileManager.default.removeItem(at: largeURL) }
+        let largeParsed = try TXTParser.parse(data: largeData, fileName: "large-screenshot.txt")
+        let chapter = try XCTUnwrap(largeParsed.chapters.first { $0.title == "第2章 调戏" })
+        let locator = ReadingLocator.txt(
+            TXTLocator(
+                chapterIndex: chapter.index,
+                utf16Offset: 0,
+                progression: Double(chapter.startUTF16) / Double((largeText as NSString).length),
+                absoluteUTF16: chapter.startUTF16
+            )
+        )
+        let largeIndex = try XCTUnwrap(TXTBlockIndex.build(data: largeData, normalized: largeText))
+        let (largeVC, largeWindow) = makeController(
+            url: largeURL,
+            chapters: largeParsed.chapters,
+            preferences: prefs,
+            initialLocator: locator,
+            renderRules: [TXTRenderRule(name: "隐藏重复章名", pattern: #"^第2章 调戏\n"#)],
+            blockIndex: largeIndex
+        )
+        defer { largeWindow.isHidden = true }
+        waitForCondition {
+            !largeVC.debugPending && (self.pagedTextView(in: largeVC)?.text.contains("他沿着石阶往下走") ?? false)
+        }
+
+        let largeFirstPage = try XCTUnwrap(pagedTextView(in: largeVC)?.text)
+        XCTAssertTrue(largeFirstPage.contains("他沿着石阶往下走"), "应定位到第2章开头，实际页面：\n\(largeFirstPage)")
+        XCTAssertTrue(
+            largeFirstPage.contains("女的身量娇小"),
+            "大书窗口化并净化重复章名后，也不应在两段正文处提前跳页。实际第一页：\n\(largeFirstPage)"
+        )
+
+        let bodyOffset = (largeText as NSString).range(of: "他沿着石阶往下走").location
+        XCTAssertNotEqual(bodyOffset, NSNotFound)
+        let bodyLocator = ReadingLocator.txt(
+            TXTLocator(
+                chapterIndex: chapter.index,
+                utf16Offset: bodyOffset - chapter.startUTF16,
+                progression: Double(bodyOffset) / Double((largeText as NSString).length),
+                absoluteUTF16: bodyOffset
+            )
+        )
+        largeVC.debugJump(to: bodyLocator)
+        waitForCondition {
+            !largeVC.debugPending && (self.pagedTextView(in: largeVC)?.text.contains("他沿着石阶往下走") ?? false)
+        }
+        let bodyFirstPage = try XCTUnwrap(pagedTextView(in: largeVC)?.text)
+        XCTAssertTrue(
+            bodyFirstPage.contains("女的身量娇小"),
+            "定位到章名后的首个正文字符时，仍应连续排入第三段。实际页面：\n\(bodyFirstPage)"
+        )
+
+        let boundaryOffset = (largeText as NSString).range(of: "女的身量娇小").location
+        XCTAssertNotEqual(boundaryOffset, NSNotFound)
+        let boundaryByte = Data((largeText as NSString).substring(to: boundaryOffset).utf8).count
+        let boundaryIndex = TXTBlockIndex(
+            cuts: [
+                TXTBlockIndex.Cut(byte: 0, utf16: 0),
+                TXTBlockIndex.Cut(byte: boundaryByte, utf16: boundaryOffset),
+                TXTBlockIndex.Cut(byte: largeData.count, utf16: (largeText as NSString).length),
+            ]
+        )
+        let (boundaryVC, boundaryWindow) = makeController(
+            url: largeURL,
+            chapters: largeParsed.chapters,
+            preferences: prefs,
+            initialLocator: bodyLocator,
+            renderRules: [TXTRenderRule(name: "隐藏重复章名", pattern: #"^第2章 调戏\n"#)],
+            blockIndex: boundaryIndex
+        )
+        defer { boundaryWindow.isHidden = true }
+        waitForCondition {
+            !boundaryVC.debugPending && (self.pagedTextView(in: boundaryVC)?.text.contains("他沿着石阶往下走") ?? false)
+        }
+        let boundaryPage = try XCTUnwrap(pagedTextView(in: boundaryVC)?.text)
+        XCTAssertTrue(
+            boundaryPage.contains("女的身量娇小"),
+            "本章在窗口边界后仍有正文时，不应把窗口末尾排成只有两段的短页。实际页面：\n\(boundaryPage)"
+        )
     }
 
     func testVerticalScrollFrameIsClippedBetweenHeaderAndFooter() throws {

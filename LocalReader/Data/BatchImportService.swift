@@ -129,6 +129,7 @@ enum BatchImportService {
         var totalUncompressed: UInt64 = 0
 
         for entry in entries {
+            try Task.checkCancellation()
             let path = entry.path.replacingOccurrences(of: "\\", with: "/")
             guard !path.isEmpty else { continue }
             if isMacOSMetadataPath(path) {
@@ -173,13 +174,10 @@ enum BatchImportService {
             do {
                 try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try? fm.removeItem(at: destination)
-                let checksum = try await archive.extract(entry, to: destination)
-                guard checksum == entry.checksum else {
-                    failures.append("\(path)：归档条目校验失败")
-                    try? fm.removeItem(at: destination)
-                    continue
-                }
+                try await BookTransferArchive.extractChecked(archive, entry, to: destination)
                 urls.append(destination)
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 failures.append("\(path)：解压失败")
             }

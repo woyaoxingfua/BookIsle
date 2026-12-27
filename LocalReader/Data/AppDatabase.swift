@@ -39,6 +39,14 @@ final class AppDatabase: @unchecked Sendable {
             for statement in schemaStatements {
                 try db.execute(sql: statement)
             }
+            try ensureColumn(db, table: "books", column: "chapter_rule", definition: "BLOB")
+            try ensureColumn(db, table: "books", column: "private_rules", definition: "BLOB")
+            try ensureColumn(db, table: "books", column: "index_enabled", definition: "INTEGER")
+            try db.execute(sql: """
+                UPDATE books SET index_enabled = EXISTS(
+                    SELECT 1 FROM search_segments WHERE book_id = books.id
+                ) WHERE index_enabled IS NULL
+                """)
             try ensureColumn(db, table: "books", column: "txt_index_v1", definition: "BLOB")
             try ensureColumn(db, table: "books", column: "cover_recipe_v1", definition: "BLOB")
             try ensureColumn(db, table: "books", column: "txt_append_start_utf16", definition: "INTEGER")
@@ -343,7 +351,31 @@ final class AppDatabase: @unchecked Sendable {
         }
     }
 
-    func insertImportedBook(book: Book, chapters: [TXTChapter], segments: [SearchSegment], txtIndex: TXTBlockIndex? = nil) throws {
+    func privateRulesByBook() throws -> [String: [TXTRenderRule]] {
+        try dbQueue.read { db in
+            var result = [String: [TXTRenderRule]]()
+            for row in try Row.fetchAll(db, sql: "SELECT id, private_rules FROM books WHERE private_rules IS NOT NULL") {
+                result[row["id"]] = try JSONDecoder().decode([TXTRenderRule].self, from: row["private_rules"])
+            }
+            return result
+        }
+    }
+
+    func savePrivateRules(_ rules: [TXTRenderRule], for id: String) throws {
+        let data = rules.isEmpty ? nil : try JSONEncoder().encode(rules)
+        try dbQueue.write { db in
+            try db.execute(sql: "UPDATE books SET private_rules = ? WHERE id = ?", arguments: [data, id])
+            guard db.changesCount == 1 else { throw LibraryError.privateVault("书籍不存在") }
+        }
+    }
+
+    func shouldIndex(_ id: String) throws -> Bool {
+        try dbQueue.read { db in
+            try Bool.fetchOne(db, sql: "SELECT index_enabled FROM books WHERE id = ?", arguments: [id]) ?? false
+        }
+    }
+
+    func insertImportedBook(book: Book, chapters: [TXTChapter], segments: [SearchSegment], txtIndex: TXTBlockIndex? = nil, indexEnabled: Bool? = nil) throws {
         try dbQueue.write { db in
             try db.execute(
                 sql: """
@@ -358,6 +390,8 @@ final class AppDatabase: @unchecked Sendable {
                 ]
             )
 
+            try db.execute(sql: "UPDATE books SET index_enabled = ? WHERE id = ?",
+                           arguments: [indexEnabled ?? !segments.isEmpty, book.id])
             if let txtIndex {
                 let blob = try JSONEncoder().encode(txtIndex)
                 try db.execute(sql: "UPDATE books SET txt_index_v1 = ? WHERE id = ?", arguments: [blob, book.id])
@@ -694,6 +728,59 @@ final class AppDatabase: @unchecked Sendable {
 
     // MARK: - TXT chapters
 
+    func chapterRule(for id: String) throws -> TXTChapterRuleConfig? {
+        try dbQueue.read { db in
+            guard let data = try Data.fetchOne(db, sql: "SELECT chapter_rule FROM books WHERE id = ?", arguments: [id])
+            else { return nil }
+            return try JSONDecoder().decode(TXTChapterRuleConfig.self, from: data).clamped()
+        }
+    }
+
+    func replaceChapterRule(_ config: TXTChapterRuleConfig, book: Book, text: String) throws {
+        let previous = try chapters(bookId: book.id)
+        let old = TXTAnchorResolver(normalizedText: text, chapters: previous)
+        let chapters = TXTChapterDetector.detect(in: text, config: config).chapters
+        guard !chapters.isEmpty else { throw TXTAppendDatabaseError.invalidChapters }
+        let next = TXTAnchorResolver(normalizedText: text, chapters: chapters)
+        let segments = try shouldIndex(book.id) ? TXTParser.makeSearchSegments(text: text, chapters: chapters) : []
+        try dbQueue.write { db in
+            try db.execute(sql: "UPDATE books SET chapter_rule = ? WHERE id = ? AND file_hash = ? AND format = 'txt'",
+                           arguments: [try JSONEncoder().encode(config), book.id, book.fileHash])
+            guard db.changesCount == 1 else { throw TXTAppendDatabaseError.staleBook }
+            for table in ["reading_progress", "bookmarks", "highlights"] {
+                let rows = try Row.fetchAll(db, sql: "SELECT rowid AS rid, locator_json FROM \(table) WHERE book_id = ?",
+                                            arguments: [book.id])
+                for row in rows {
+                    let locator = try ReadingLocator.decode(row["locator_json"])
+                    guard case .txt(let position) = locator else { throw TXTAppendDatabaseError.invalidChapters }
+                    let absolute: Int
+                    if let value = position.currentAbsoluteUTF16 { absolute = value }
+                    else if case .verified(let value, _) = old.resolve(locator) { absolute = value }
+                    else { throw TXTAppendDatabaseError.invalidChapters }
+                    guard var updated = next.locator(at: absolute) else { throw TXTAppendDatabaseError.invalidChapters }
+                    updated.progression = position.progression
+                    let id: Int64 = row["rid"]
+                    try db.execute(sql: "UPDATE \(table) SET locator_json = ? WHERE rowid = ?",
+                                   arguments: [try ReadingLocator.txt(updated).encoded(), id])
+                }
+            }
+            try db.execute(sql: "DELETE FROM chapters WHERE book_id = ?", arguments: [book.id])
+            let insert = try db.makeStatement(sql: """
+                INSERT INTO chapters(book_id, chapter_index, title, start_utf16, length_utf16) VALUES (?, ?, ?, ?, ?)
+                """)
+            for c in chapters {
+                try insert.execute(arguments: [book.id, c.index, c.title, c.startUTF16, c.lengthUTF16])
+            }
+            try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [book.id])
+            let add = try db.makeStatement(sql: """
+                INSERT INTO search_segments(book_id, segment_index, title, text, locator_json) VALUES (?, ?, ?, ?, ?)
+                """)
+            for (i, segment) in segments.enumerated() {
+                try add.execute(arguments: [book.id, i, segment.title, segment.text, try segment.locator.encoded()])
+            }
+        }
+    }
+
     func chapters(bookId: String) throws -> [TXTChapter] {
         try dbQueue.read { db in
             let rows = try Row.fetchAll(
@@ -989,6 +1076,7 @@ final class AppDatabase: @unchecked Sendable {
     func replaceSearchSegments(bookId: String, segments: [SearchSegment]) throws {
         try dbQueue.write { db in
             try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [bookId])
+            try db.execute(sql: "UPDATE books SET index_enabled = 1 WHERE id = ?", arguments: [bookId])
             guard !segments.isEmpty else { return }
             let encoder = JSONEncoder()
             let stmt = try db.makeStatement(
@@ -1006,6 +1094,7 @@ final class AppDatabase: @unchecked Sendable {
 
     func clearSearchIndex() throws {
         try dbQueue.write { db in
+            try db.execute(sql: "UPDATE books SET index_enabled = 0")
             try db.execute(sql: "DELETE FROM search_segments")
             if ftsEnabled {
                 try db.execute(sql: "INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
@@ -1145,6 +1234,7 @@ final class AppDatabase: @unchecked Sendable {
                 )
             }
 
+            let privateData: Data? = bookRow["private_rules"]
             return BookBundle(
                 book: book,
                 chapters: chapters,
@@ -1154,7 +1244,9 @@ final class AppDatabase: @unchecked Sendable {
                 segments: segments,
                 txtIndexData: bookRow["txt_index_v1"],
                 tags: try String.fetchAll(db, sql: "SELECT tag FROM book_tags WHERE book_id = ? ORDER BY created_at, tag",
-                                          arguments: [id])
+                                          arguments: [id]),
+                chapterRule: bookRow["chapter_rule"], indexEnabled: bookRow["index_enabled"],
+                privateRules: try privateData.map { try JSONDecoder().decode([TXTRenderRule].self, from: $0) }
             )
         }
     }
@@ -1174,6 +1266,9 @@ final class AppDatabase: @unchecked Sendable {
                     book.lastOpenedAt?.timeIntervalSince1970, book.progression, book.isPinned ? 1 : 0, book.importNote,
                 ]
             )
+            let ruleData = try bundle.privateRules.map { try JSONEncoder().encode($0) }
+            try db.execute(sql: "UPDATE books SET chapter_rule = ?, index_enabled = ?, private_rules = ? WHERE id = ?",
+                           arguments: [bundle.chapterRule, bundle.indexEnabled ?? !bundle.segments.isEmpty, ruleData, book.id])
             for (index, tag) in (bundle.tags ?? []).enumerated() {
                 try db.execute(sql: "INSERT INTO book_tags(book_id, tag, created_at) VALUES (?, ?, ?)",
                                arguments: [book.id, tag, book.addedAt.timeIntervalSince1970 + Double(index) / 1000])

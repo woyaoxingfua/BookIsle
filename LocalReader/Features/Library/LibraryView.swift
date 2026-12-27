@@ -1074,9 +1074,7 @@ struct LibraryView: View {
             passphraseTask = Task {
                 try? await Task.sleep(nanoseconds: 180_000_000)
                 guard !Task.isCancelled else { return }
-                let matches = await Task.detached(priority: .userInitiated) {
-                    VaultAuthService.verifyConfiguredPassphrase(trimmed)
-                }.value
+                let matches = await VaultGateVerifier.shared.matchesSearch(trimmed)
                 guard !Task.isCancelled, matches else { return }
                 await MainActor.run {
                     guard !env.isPrivateMode else { return }
@@ -1093,18 +1091,7 @@ struct LibraryView: View {
     }
 
     private func handleSearchSubmit() {
-        let trimmed = trimmedSearch
-        if !env.isPrivateMode,
-           !trimmed.isEmpty,
-           VaultAuthService.verifyConfiguredPassphrase(trimmed)
-        {
-            passphraseTask?.cancel()
-            searchText = ""
-            env.updateSearch(query: "")
-            onVaultEntry()
-        } else {
-            env.updateSearch(query: searchText)
-        }
+        handleSearchTextChange(searchText)
     }
 }
 
@@ -1335,6 +1322,7 @@ struct BookDetailView: View {
     @State private var showDeleteConfirm = false
     @State private var showMoveOutConfirm = false
     @State private var isMoving = false
+    @State private var verifyMoveOut = false
     @State private var localMessage: String?
     @State private var showTimeline = false
     @State private var exportSingle = false
@@ -1476,7 +1464,13 @@ struct BookDetailView: View {
             isPresented: $showMoveOutConfirm,
             titleVisibility: .visible
         ) {
-            Button("移出到普通书架") {
+            Button("移出到普通书架") { verifyMoveOut = true }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("移出后会恢复为普通书库文件，并出现在普通书架中。")
+        }
+        .sheet(isPresented: $verifyMoveOut) {
+            VaultGateSheet(title: "验证身份以移出私密库") {
                 Task {
                     isMoving = true
                     _ = await env.moveBookOutOfPrivate(bookId: bookId)
@@ -1486,9 +1480,7 @@ struct BookDetailView: View {
                     }
                 }
             }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("移出后会恢复为普通书库文件，并出现在普通书架中。")
+            .environmentObject(env)
         }
     }
 

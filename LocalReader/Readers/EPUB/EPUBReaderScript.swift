@@ -31,20 +31,28 @@ enum EPUBReaderScript {
           }
           var __lrS2TMap = __lrBuildMap(__lrS2T);
           var __lrT2SMap = __lrBuildMap(__lrT2S);
-          var __lrPhrasePairs = (__lrPhrases || []).slice().sort(function(a, b) {
-            return Array.from(b[0]).length - Array.from(a[0]).length;
+          var __lrPhraseIndex = Object.create(null);
+          (__lrPhrases || []).forEach(function(pair) {
+            var source = Array.from(pair[0]);
+            if (!source.length) { return; }
+            var key = source[0];
+            (__lrPhraseIndex[key] || (__lrPhraseIndex[key] = [])).push([source, pair[1]]);
           });
+          Object.keys(__lrPhraseIndex).forEach(function(key) {
+            __lrPhraseIndex[key].sort(function(a, b) { return b[0].length - a[0].length; });
+          });
+          var __lrEmpty = [];
           function __lrConvertText(text, mode) {
             if (mode !== 's2t' && mode !== 't2s') { return text; }
             var map = mode === 's2t' ? __lrS2TMap : __lrT2SMap;
-            var phrases = mode === 's2t' ? __lrPhrasePairs : [];
             var chars = Array.from(text);
             var output = '';
             var index = 0;
             while (index < chars.length) {
+              var phrases = mode === 's2t' && __lrPhraseIndex[chars[index]] || __lrEmpty;
               var matched = false;
               for (var p = 0; p < phrases.length; p++) {
-                var source = Array.from(phrases[p][0]);
+                var source = phrases[p][0];
                 if (index + source.length > chars.length) { continue; }
                 var okay = true;
                 for (var k = 0; k < source.length; k++) {
@@ -81,18 +89,18 @@ enum EPUBReaderScript {
                 return NodeFilter.FILTER_ACCEPT;
               }
             });
-            var nodes = [];
-            while (walker.nextNode()) { nodes.push(walker.currentNode); }
-            for (var i = 0; i < nodes.length; i++) {
-              var node = nodes[i];
+            var changed = false;
+            while (walker.nextNode()) {
+              var node = walker.currentNode;
               if (node.__lrOriginalText === undefined) {
                 node.__lrOriginalText = node.nodeValue || '';
               }
               var original = node.__lrOriginalText;
-              node.nodeValue = mode === 'none' ? original : __lrConvertText(original, mode);
+              var value = mode === 'none' ? original : __lrConvertText(original, mode);
+              if (value !== node.nodeValue) { node.nodeValue = value; changed = true; }
             }
             window.__lrVariantMode = mode;
-            try { window.dispatchEvent(new Event('resize')); } catch (e) {}
+            if (changed) { try { window.dispatchEvent(new Event('resize')); } catch (e) {} }
           };
 
           function __lrPost(message) {
@@ -189,7 +197,7 @@ enum EPUBReaderScript {
                 context.fillRect(0, 0, canvasWidth, canvasHeight);
                 data = canvas.toDataURL('image/jpeg', 0.88);
               }
-              return { type: 'image', dataURL: data, alt: image.getAttribute('alt') || '' };
+              return { type: 'image', dataURL: data, src: image.currentSrc || image.src || '', alt: image.getAttribute('alt') || '' };
             } catch (e) {
               return { type: 'image', dataURL: '', src: image.currentSrc || image.src || '', alt: image.getAttribute('alt') || '' };
             }

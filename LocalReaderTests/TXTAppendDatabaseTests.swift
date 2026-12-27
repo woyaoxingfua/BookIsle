@@ -162,6 +162,14 @@ final class TXTAppendDatabaseTests: XCTestCase {
         }
     }
 
+    func testAppendKeepsClearedIndexOff() throws {
+        let f = try fixture("第一章 春\n山谷里的旧文字")
+        try f.db.clearSearchIndex()
+        let result = try f.apply(Data((f.text + "同章续写").utf8))
+        XCTAssertFalse(try f.db.shouldIndex(result.id))
+        XCTAssertEqual(try f.db.searchSegmentCount(), 0)
+    }
+
     func testSameChapterDifferentEncodingAndUnreadBookHaveNoInventedProgress() throws {
         let f = try fixture("\u{FEFF}第一章 春\r\n甲😀乙")
         let new = f.text + "同章续写"

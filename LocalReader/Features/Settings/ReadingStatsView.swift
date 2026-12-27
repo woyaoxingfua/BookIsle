@@ -28,11 +28,11 @@ struct ReadingStatsView: View {
                     "估算阅读速度",
                     value: summary.estimatedPagesPerMinute.map { String(format: "约 %.1f 页/分钟", $0) } ?? "暂无数据"
                 )
-                LabeledContent("完读记录", value: "\(summary.totalCompletionCount) 本")
+                LabeledContent("普通书架完读书目", value: "\(summary.completedBooks.count) 本")
                 LabeledContent("最爱阅读时段", value: summary.favoriteReadingPeriodText)
                     .accessibilityIdentifier("stats-favorite-period")
                 if env.isPrivateMode, summary.privateDurationSeconds > 0 {
-                    Text("其中私密库仅计入总时长 \(Self.durationText(summary.privateDurationSeconds))，不显示书名与封面。")
+                    Text("其中私密库阅读时长 \(Self.durationText(summary.privateDurationSeconds))，不显示书名与封面。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("stats-private-total-note")
@@ -78,7 +78,7 @@ struct ReadingStatsView: View {
                     }
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("stats-private-mode")
-                    Text("“仅计入总时长”只把私密库阅读时长与完成数量汇总进总时长，不保存书名、封面、单书明细；选择“完全不计入统计”后私密库阅读不会写入任何统计。")
+                    Text("私密库仅汇总时长、阅读量和完读次数，不保存书名或单书明细。关闭后停止记录并隐藏历史汇总，重新开启后可查看原有汇总。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -95,7 +95,7 @@ struct ReadingStatsView: View {
             }
 
             Section("完读记录") {
-                if summary.completedBooks.isEmpty {
+                if summary.completedBooks.isEmpty && (!env.isPrivateMode || summary.privateCompletionCount == 0) {
                     Text("暂无完读记录")
                         .foregroundStyle(.secondary)
                 } else {
@@ -115,7 +115,7 @@ struct ReadingStatsView: View {
                     }
                 }
                 if env.isPrivateMode, summary.privateCompletionCount > 0 {
-                    Text("私密库另有 \(summary.privateCompletionCount) 本完读（仅计数，不显示书名与封面）")
+                    Text("私密库另有 \(summary.privateCompletionCount) 次完读（同一本可重复计次）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .accessibilityIdentifier("stats-private-completions")
@@ -142,7 +142,7 @@ struct ReadingStatsView: View {
                 if env.resetReadingStats() {
                     selectedDayKey = nil
                     selectedDayDetails = []
-                    summary = env.fetchReadingStats()
+                    summary = env.fetchReadingStats(respectPrivacyMode: true)
                 }
             }
             Button("取消", role: .cancel) {}
@@ -193,7 +193,7 @@ struct ReadingStatsView: View {
     }
 
     private func refreshStats() {
-        summary = env.fetchReadingStats()
+        summary = env.fetchReadingStats(respectPrivacyMode: true)
         if let key = selectedDayKey {
             selectedDayDetails = env.fetchDailyReadingDetails(dayKey: key)
         }

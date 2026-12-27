@@ -48,7 +48,13 @@ final class AppEnvironment: ObservableObject {
 
     private var normalDatabase: AppDatabase
     private var normalImporter: BookImporter
-    private let privateVaultStore: PrivateVaultStore?
+    private var cachedVaultStore: PrivateVaultStore?
+    private var privateVaultStore: PrivateVaultStore? {
+        if cachedVaultStore == nil, UIApplication.shared.isProtectedDataAvailable {
+            cachedVaultStore = try? PrivateVaultStore(paths: paths)
+        }
+        return cachedVaultStore
+    }
     private(set) var shelfCovers = ShelfCoverCache()
     private var privateSession: PrivateVaultSession? {
         didSet {
@@ -129,17 +135,17 @@ final class AppEnvironment: ObservableObject {
         normalDatabase = initialDatabase
         normalImporter = BookImporter(paths: paths, database: initialDatabase)
         if let privateVaultStore {
-            self.privateVaultStore = privateVaultStore
+            self.cachedVaultStore = privateVaultStore
         } else {
             #if DEBUG && targetEnvironment(simulator)
             let args = ProcessInfo.processInfo.arguments
             if args.contains("-uiTestReset") && args.contains("-uiTestVaultTimeout") {
-                self.privateVaultStore = try? PrivateVaultStore(paths: paths, key: SymmetricKey(size: .bits256))
+                self.cachedVaultStore = try? PrivateVaultStore(paths: paths, key: SymmetricKey(size: .bits256))
             } else {
-                self.privateVaultStore = try? PrivateVaultStore(paths: paths)
+                self.cachedVaultStore = try? PrivateVaultStore(paths: paths)
             }
             #else
-            self.privateVaultStore = try? PrivateVaultStore(paths: paths)
+            self.cachedVaultStore = try? PrivateVaultStore(paths: paths)
             #endif
         }
         if let data = try? Data(contentsOf: paths.rulesURL),
@@ -316,7 +322,7 @@ final class AppEnvironment: ObservableObject {
             for url in urls {
                 guard await MainActor.run(body: { self.vaultSessionID == origin }) else { break }
                 do {
-                    let autoIndex = UserDefaults.standard.object(forKey: "autoIndexSearchOnImport") as? Bool ?? true
+                    let autoIndex = BookImporter.indexNewBooks
                     let outcome = try await importer.importFileWithOutcome(at: url, buildSearchIndex: autoIndex)
                     if outcome.isNew {
                         importedCount += 1
@@ -447,7 +453,7 @@ final class AppEnvironment: ObservableObject {
                     return true
                 }) else { break }
                 do {
-                    let outcome = try await importer.importFileWithOutcome(at: bookURL)
+                    let outcome = try await importer.importFileWithOutcome(at: bookURL, buildSearchIndex: BookImporter.indexNewBooks)
                     if outcome.isNew {
                         importedCount += 1
                         addedIDs.append(outcome.book.id)
@@ -1008,10 +1014,15 @@ final class AppEnvironment: ObservableObject {
         guard !isPrivateMode else { return }
         guard !isLibraryBusy else { throw LibraryError.privateVault("正在处理书库，请稍候。") }
         guard let store = privateVaultStore else {
-            throw LibraryError.privateVault("钥匙串不可用，无法打开私密库")
+            throw LibraryError.privateVault("私密库存储暂不可用，请解锁设备并检查可用空间后重试")
         }
         // A failed save stays recoverable in this process, behind authentication.
         let session = try finishingSession ?? store.openSession()
+        do { privateBookRenderRules = try session.database.privateRulesByBook() }
+        catch {
+            if finishingSession == nil { session.closeAndCleanup() }
+            throw error
+        }
         do { try PrivateTXTAppend.recover(in: session) }
         catch { alertMessage = "有更新文件暂时无法核对，已保留待确认的文件。" }
         finishingSession = nil
@@ -1070,9 +1081,16 @@ final class AppEnvironment: ObservableObject {
 
     func privateVaultWillResignActive() {
         flushTXTProgress()
-        guard isPrivateMode else { return }
+        guard let session = privateSession, !isVaultWorking else { return }
         privatePersistTask?.cancel()
-        _ = persistPrivateVaultIfNeeded(showError: false)
+        var token = UIBackgroundTaskIdentifier.invalid
+        token = UIApplication.shared.beginBackgroundTask(withName: "BookIsle.VaultSnapshot") {
+            if token != .invalid { UIApplication.shared.endBackgroundTask(token); token = .invalid }
+        }
+        Task {
+            defer { if token != .invalid { UIApplication.shared.endBackgroundTask(token) } }
+            await persistInBackground(session)
+        }
     }
 
     func coverURL(for book: Book) -> URL? {
@@ -1151,6 +1169,16 @@ final class AppEnvironment: ObservableObject {
         return result
     }
 
+    func prepareReaderFile(for book: Book) async throws -> URL {
+        guard let session = privateSession else { return try readerFileURL(for: book) }
+        let url = try await Task.detached(priority: .userInitiated) {
+            try session.decryptedBookURL(for: book)
+        }.value
+        try Task.checkCancellation()
+        guard privateSession === session else { throw TXTRevisionError.expired }
+        return url
+    }
+
     func readerFileURL(for book: Book) throws -> URL {
         if isPrivateMode, let session = privateSession {
             return try session.decryptedBookURL(for: book)
@@ -1172,25 +1200,25 @@ final class AppEnvironment: ObservableObject {
             return false
         }
         guard let store = privateVaultStore else {
-            alertMessage = "钥匙串不可用，无法访问私密库。"
+            alertMessage = "私密库存储暂不可用，请解锁设备并检查可用空间后重试。"
             return false
         }
         isVaultWorking = true
         defer { isVaultWorking = false }
         let normalDatabase = self.normalDatabase
         let paths = self.paths
+        let rules = txtRules.bookRenderRules[bookId]
         do {
             _ = try await Task.detached(priority: .userInitiated) {
                 try store.moveBookFromNormal(
                     bookId: bookId,
                     normalDatabase: normalDatabase,
-                    normalPaths: paths
+                    normalPaths: paths, rules: rules
                 )
             }.value
             searchTask?.cancel()
             searchHits = []
-            if let movedRules = txtRules.bookRenderRules.removeValue(forKey: bookId) {
-                privateBookRenderRules[bookId] = movedRules
+            if txtRules.bookRenderRules.removeValue(forKey: bookId) != nil {
                 saveRuleConfiguration()
                 rulesRevision += 1
             }
@@ -1218,6 +1246,7 @@ final class AppEnvironment: ObservableObject {
         let normalDatabase = self.normalDatabase
         let paths = self.paths
         do {
+            let savedRules = privateBookRenderRules[bookId]
             _ = try await Task.detached(priority: .userInitiated) {
                 try store.moveBookToNormal(
                     bookId: bookId,
@@ -1226,7 +1255,8 @@ final class AppEnvironment: ObservableObject {
                     normalPaths: paths
                 )
             }.value
-            if let movedRules = privateBookRenderRules.removeValue(forKey: bookId) {
+            if privateSession === session { privateBookRenderRules.removeValue(forKey: bookId) }
+            if let movedRules = savedRules {
                 txtRules.bookRenderRules[bookId] = movedRules
                 saveRuleConfiguration()
                 rulesRevision += 1
@@ -1243,12 +1273,25 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
+    private func persistInBackground(_ session: PrivateVaultSession) async {
+        guard privateSession === session, !isVaultWorking else { return }
+        let generation = session.writeGeneration
+        do {
+            try await Task.detached(priority: .utility) {
+                try session.persistInBackground(generation: generation)
+            }.value
+        } catch {
+            if privateSession === session { alertMessage = "保存私密库失败，请检查可用空间。" }
+        }
+    }
+
     private func schedulePrivateVaultPersist() {
         privatePersistTask?.cancel()
+        guard let session = privateSession else { return }
         privatePersistTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled, let self, self.isPrivateMode else { return }
-            _ = self.persistPrivateVaultIfNeeded(showError: false)
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled, let self else { return }
+            await self.persistInBackground(session)
         }
     }
 
@@ -1306,7 +1349,7 @@ final class AppEnvironment: ObservableObject {
                 let url = dir.appendingPathComponent(title + ".txt")
                 try MergeScan.concatenate(parts, into: url, load: load)
                 let outcome = try await importer.importFileWithOutcome(at: url,
-                    buildSearchIndex: UserDefaults.standard.object(forKey: "autoIndexSearchOnImport") as? Bool ?? true)
+                    buildSearchIndex: BookImporter.indexNewBooks)
                 guard outcome.isNew else { throw LibraryError.importFailed("书库中已有相同的合订本。") }
             }
         }.value
@@ -1372,6 +1415,7 @@ final class AppEnvironment: ObservableObject {
         if let session {
             privatePersistTask?.cancel()
             let stage = try await Task.detached(priority: .userInitiated) {
+                session.invalidateBackgroundWrites()
                 let original = try TXTRevisionChoice.original(book, paths: paths, session: session)
                 return try PrivateTXTAppend.prepare(in: session, book: book, original: original, incoming: incoming)
             }.value
@@ -1735,7 +1779,7 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    nonisolated private static func prepareRewrite(_ sourceURL: URL, title: String, find: String, replace: String, isRegex: Bool) throws -> Rewrite? {
+    nonisolated private static func prepareRewrite(_ sourceURL: URL, title: String, find: String, replace: String, isRegex: Bool, config: TXTChapterRuleConfig) throws -> Rewrite? {
         let regex = try Self.makeRegex(find: find, isRegex: isRegex)
         let original = try TXTParser.normalizedText(contentsOf: sourceURL)
         let ns = original as NSString
@@ -1768,7 +1812,7 @@ final class AppEnvironment: ObservableObject {
             throw LibraryError.importFailed("替换后内容为空，已取消写回。")
         }
         let newHash = SHA256.hash(data: newData).map { String(format: "%02x", $0) }.joined()
-        let parsed = try TXTParser.parse(data: newData, fileName: title + ".txt")
+        let parsed = try TXTParser.parse(data: newData, fileName: title + ".txt", config: config)
         return Rewrite(data: newData, hash: newHash, parsed: parsed,
                        index: TXTBlockIndex.build(data: newData, normalized: parsed.text), edits: segmentsReplaced)
     }
@@ -1793,7 +1837,8 @@ final class AppEnvironment: ObservableObject {
             flushTXTProgress()
             let sourceURL = try readerFileURL(for: book)
             let prepared = try await Task.detached(priority: .userInitiated) {
-                try Self.prepareRewrite(sourceURL, title: book.title, find: find, replace: replace, isRegex: isRegex)
+                try Self.prepareRewrite(sourceURL, title: book.title, find: find, replace: replace, isRegex: isRegex,
+                                        config: owner.chapterRule(for: book.id) ?? .default)
             }.value
             try Task.checkCancellation()
             guard owner === database else { throw TXTRevisionError.expired }
@@ -1814,7 +1859,7 @@ final class AppEnvironment: ObservableObject {
                 candidate = try session.store.openSession(copying: session)
             } else { candidate = nil }
             defer { if let candidate, candidate !== privateSession { candidate.closeAndCleanup() } }
-            let autoIndex = UserDefaults.standard.object(forKey: "autoIndexSearchOnImport") as? Bool ?? true
+            let autoIndex = try owner.shouldIndex(book.id)
 
             let newFileName: String
             var wroteNewNormalFile = false
@@ -1942,10 +1987,9 @@ final class AppEnvironment: ObservableObject {
         isVaultWorking = true
         defer { isVaultWorking = false }
         do {
-            // If the index was previously cleared, re-extract segments from source books on disk.
-            let currentSegments = (try? owner.searchSegmentCount()) ?? 0
-            if currentSegments == 0 && !snapshotBooks.isEmpty {
+            if !snapshotBooks.isEmpty {
                 for book in snapshotBooks {
+                    if try owner.shouldIndex(book.id) { continue }
                     guard origin == vaultSessionID, owner === database else { return nil }
                     if let url = try? readerFileURL(for: book),
                        let segments = try? await BookImporter.extractSearchSegments(for: book, at: url),
@@ -2096,7 +2140,7 @@ final class AppEnvironment: ObservableObject {
             return false
         }
         guard let store = privateVaultStore else {
-            alertMessage = "钥匙串不可用，无法访问私密库。"
+            alertMessage = "私密库存储暂不可用，请解锁设备并检查可用空间后重试。"
             return false
         }
         let selected = Set(ids)
@@ -2117,7 +2161,7 @@ final class AppEnvironment: ObservableObject {
         privatePersistTask?.cancel()
         do {
             let result = try await store.moveBatch(targetBooks, from: normalDB, paths: normalPaths,
-                                                   activeSession: activeSession) { [weak self] step in
+                                                   activeSession: activeSession, rules: txtRules.bookRenderRules) { [weak self] step in
                 guard let self, self.privateSession === activeSession else { return false }
                 self.vaultMoveStep = step
                 return true
@@ -2125,7 +2169,7 @@ final class AppEnvironment: ObservableObject {
             failures = result.errors
             for id in result.ids {
                 if let rules = txtRules.bookRenderRules.removeValue(forKey: id) {
-                    if privateSession === activeSession { privateBookRenderRules[id] = rules }
+                    if activeSession != nil && privateSession === activeSession { privateBookRenderRules[id] = rules }
                     movedRules = true
                 }
             }
@@ -2171,6 +2215,7 @@ final class AppEnvironment: ObservableObject {
         for book in targetBooks {
             guard privateSession === session else { break }
             do {
+                let savedRules = privateBookRenderRules[book.id]
                 _ = try await Task.detached(priority: .userInitiated) {
                     try store.moveBookToNormal(
                         bookId: book.id,
@@ -2179,7 +2224,8 @@ final class AppEnvironment: ObservableObject {
                         normalPaths: normalPaths
                     )
                 }.value
-                if let rules = privateBookRenderRules.removeValue(forKey: book.id) {
+                if privateSession === session { privateBookRenderRules.removeValue(forKey: book.id) }
+                if let rules = savedRules {
                     txtRules.bookRenderRules[book.id] = rules
                     movedRules = true
                 }
@@ -2252,13 +2298,14 @@ final class AppEnvironment: ObservableObject {
     }
 
     func fetchReadingStats(
+        respectPrivacyMode: Bool = false,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> ReadingStatsSummary {
         (try? normalDatabase.fetchReadingStats(
             now: now,
             calendar: calendar,
-            includePrivateAggregate: true
+            includePrivateAggregate: !respectPrivacyMode || privateReadingStatsMode == .totalTimeOnly
         )) ?? ReadingStatsSummary()
     }
 
@@ -2337,6 +2384,34 @@ final class AppEnvironment: ObservableObject {
 
     // MARK: - TXT rule configuration
 
+    func chapterConfig(for id: String) -> TXTChapterRuleConfig {
+        (try? database.chapterRule(for: id)) ?? (isPrivateMode ? .default : txtRules.chapter)
+    }
+
+    func applyChapterRule(_ config: TXTChapterRuleConfig, to book: Book) async -> Bool {
+        guard book.format == .txt, !isLibraryBusy else { return false }
+        isVaultWorking = true
+        defer { isVaultWorking = false }
+        let owner = database
+        do {
+            flushTXTProgress()
+            let url = try await prepareReaderFile(for: book)
+            guard owner === database else { return false }
+            try await Task.detached(priority: .userInitiated) {
+                let text = try TXTParser.normalizedText(contentsOf: url)
+                try owner.replaceChapterRule(config.clamped(), book: book, text: text)
+            }.value
+            guard owner === database else { return false }
+            rulesRevision += 1
+            if isPrivateMode { schedulePrivateVaultPersist() }
+            return true
+        } catch {
+            if owner === database { alertMessage = "无法更新本书目录，请核对原书和阅读记录。" }
+            return false
+        }
+    }
+
+    // Legacy global defaults remain readable from existing backups.
     func updateChapterRuleConfig(_ config: TXTChapterRuleConfig) {
         let clamped = config.clamped()
         guard txtRules.chapter != clamped else { return }
@@ -2396,6 +2471,13 @@ final class AppEnvironment: ObservableObject {
             saveRuleConfiguration()
         case let .book(bookId):
             if isPrivateMode {
+                do {
+                    try database.savePrivateRules(rules, for: bookId)
+                    schedulePrivateVaultPersist()
+                } catch {
+                    alertMessage = "无法保存本书的净化规则。"
+                    return
+                }
                 if rules.isEmpty {
                     privateBookRenderRules.removeValue(forKey: bookId)
                 } else {

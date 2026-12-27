@@ -1,3 +1,4 @@
+import CommonCrypto
 import CryptoKit
 import Foundation
 import Security
@@ -20,7 +21,6 @@ enum VaultCryptoError: LocalizedError {
 }
 
 enum VaultCrypto {
-    static let defaultPBKDF2Iterations = 60_000
 
     static func seal(_ data: Data, using key: SymmetricKey) throws -> Data {
         let box = try AES.GCM.seal(data, using: key)
@@ -51,27 +51,19 @@ enum VaultCrypto {
         iterations: Int,
         keyByteCount: Int = 32
     ) throws -> Data {
-        guard iterations > 0, keyByteCount > 0 else { throw VaultCryptoError.invalidKey }
-        let passwordKey = SymmetricKey(data: Data(password.utf8))
-        let blockCount = (keyByteCount + 31) / 32
-        var derived = Data()
-        for blockIndex in 1...blockCount {
-            var blockSalt = salt
-            var index = UInt32(blockIndex).bigEndian
-            withUnsafeBytes(of: &index) { blockSalt.append(contentsOf: $0) }
-            var u = Data(HMAC<SHA256>.authenticationCode(for: blockSalt, using: passwordKey))
-            var t = u
-            if iterations > 1 {
-                for _ in 1..<iterations {
-                    u = Data(HMAC<SHA256>.authenticationCode(for: u, using: passwordKey))
-                    for position in t.indices {
-                        t[position] ^= u[position]
-                    }
-                }
-            }
-            derived.append(t)
+        guard let rounds = UInt32(exactly: iterations), rounds > 0, keyByteCount > 0 else {
+            throw VaultCryptoError.invalidKey
         }
-        return Data(derived.prefix(keyByteCount))
+        var output = [UInt8](repeating: 0, count: keyByteCount)
+        let result = password.withCString { ptr in
+            salt.withUnsafeBytes { raw in
+                CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), ptr, password.utf8.count,
+                                     raw.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                                     CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), rounds, &output, keyByteCount)
+            }
+        }
+        guard result == kCCSuccess else { throw VaultCryptoError.invalidKey }
+        return Data(output)
     }
 
     static func constantTimeEquals(_ lhs: Data, _ rhs: Data) -> Bool {

@@ -211,9 +211,16 @@ final class M3Tests: XCTestCase {
         try Data(folderA.utf8).write(to: folder.appendingPathComponent("文件夹甲.txt"))
         try Data(folderB.utf8).write(to: nested.appendingPathComponent("文件夹乙.txt"))
         try Data([1, 2, 3]).write(to: folder.appendingPathComponent("忽略.jpg"))
+        let keyName = "autoIndexSearchOnImport"
+        let previous = UserDefaults.standard.object(forKey: keyName)
+        defer { UserDefaults.standard.set(previous, forKey: keyName) }
+        UserDefaults.standard.set(false, forKey: keyName)
         env.importFolder(folder)
         await waitForImport(env)
         XCTAssertEqual(env.books.map(\.title).sorted(), ["文件夹甲", "文件夹乙"].sorted())
+
+        XCTAssertEqual(try env.database.searchSegmentCount(), 0)
+        UserDefaults.standard.set(previous, forKey: keyName)
 
         // Re-importing the same folder recognizes duplicates and keeps library size.
         env.importFolder(folder)
@@ -593,6 +600,11 @@ final class M3Tests: XCTestCase {
             calendar: calendar,
             privateBook: true
         )
+        let displayed = env.fetchReadingStats(respectPrivacyMode: true, now: day3, calendar: calendar)
+        XCTAssertEqual(displayed.privateDurationSeconds, 0)
+        XCTAssertEqual(displayed.privateCompletionCount, 0)
+        XCTAssertEqual(displayed.totalDurationSeconds, 2700, accuracy: 0.001)
+        // The source aggregates are preserved for a future opt-in.
         stats = env.fetchReadingStats(now: day3, calendar: calendar)
         XCTAssertEqual(stats.totalDurationSeconds, 3900, accuracy: 0.001)
         XCTAssertEqual(stats.privateDurationSeconds, 1200, accuracy: 0.001)

@@ -135,6 +135,17 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(derived1.count, 32)
     }
 
+    func testBackupPasswordPolicyAndLegacyDerivation() throws {
+        for password in ["    ", "1234", "          ", " 123456789 "] {
+            XCTAssertFalse(PrivateVaultBackup.acceptsNewPassphrase(password))
+        }
+        XCTAssertTrue(PrivateVaultBackup.acceptsNewPassphrase("独立备份口令2026"))
+        XCTAssertEqual(PrivateVaultBackup.defaultPBKDF2Iterations, 600_000)
+        let result = try VaultCrypto.pbkdf2SHA256(password: "password", salt: Data("salt".utf8), iterations: 1)
+        XCTAssertEqual(result.map { String(format: "%02x", $0) }.joined(),
+                       "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+    }
+
     func testVaultAuthAndAutoLockPolicy() throws {
         let config = try VaultAuthService.makeConfig(
             passphrase: "芝麻开门",
@@ -329,6 +340,9 @@ final class PrivateVaultTests: XCTestCase {
         let index = try XCTUnwrap(env.database.txtIndex(bookId: normalBook.id))
         let originalHash = normalBook.fileHash
 
+        let scope = TXTRuleScope.book(normalBook.id)
+        let rule = TXTRenderRule(name: "携带规则", pattern: "只属于这本书")
+        env.upsertRenderRule(rule, scope: scope)
         let movedIn = await env.moveBookToPrivate(bookId: normalBook.id)
         XCTAssertTrue(movedIn)
         XCTAssertTrue(env.books.isEmpty)
@@ -345,6 +359,13 @@ final class PrivateVaultTests: XCTestCase {
         }
 
         try env.enterPrivateVault()
+        XCTAssertEqual(env.renderRules(for: scope), [rule])
+        let second = TXTRenderRule(name: "仅私密", pattern: "规则不应外泄")
+        env.upsertRenderRule(second, scope: scope)
+        env.lockPrivateVault()
+        XCTAssertFalse(try String(contentsOf: paths.rulesURL, encoding: .utf8).contains("规则不应外泄"))
+        try env.enterPrivateVault()
+        XCTAssertEqual(env.renderRules(for: scope), [rule, second])
         let privateBook = try XCTUnwrap(env.books.first)
         XCTAssertEqual(try env.database.txtIndex(bookId: privateBook.id)?.cuts.map(\.byte), index.cuts.map(\.byte))
         XCTAssertEqual(privateBook.id, normalBook.id)
@@ -366,6 +387,7 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertNil(try env.database.book(id: privateBook.id))
         env.lockPrivateVault()
 
+        XCTAssertEqual(env.renderRules(for: scope), [rule, second])
         let restoredBook = try XCTUnwrap(env.books.first)
         let restoredIndex = try XCTUnwrap(env.database.txtIndex(bookId: restoredBook.id))
         XCTAssertEqual(restoredIndex.cuts.map(\.utf16), index.cuts.map(\.utf16))
@@ -496,6 +518,10 @@ final class PrivateVaultTests: XCTestCase {
         source.addBookmark(bookId: original.id, locator: locator, title: "灯塔", excerpt: "月光")
         source.lockPrivateVault()
 
+        do {
+            _ = try await BackupService.exportPrivateOnly(privateVault: sourceStore, privatePassphrase: "1234")
+            XCTFail("导出服务也必须执行口令检查")
+        } catch LibraryError.invalidBackup(_) {}
         let passphrase = "独立口令-只恢复所选书库"
         let url = try await BackupService.exportPrivateOnly(privateVault: sourceStore, privatePassphrase: passphrase)
         defer { try? FileManager.default.removeItem(at: url) }
@@ -522,6 +548,21 @@ final class PrivateVaultTests: XCTestCase {
         let oldBook = try XCTUnwrap(target.books.first)
         target.lockPrivateVault()
         let oldDatabase = try Data(contentsOf: paths.privateDatabaseURL)
+
+        // Build a legacy fixture from our own test vault using the original header format.
+        let start = PrivateVaultBackup.encryptionMagic.count
+        let salt = bytes.subdata(in: start..<(start + 16))
+        let header = start + 20
+        XCTAssertEqual(Array(bytes[(header - 4)..<header]), [0, 9, 39, 192])
+        let key = try VaultCrypto.pbkdf2SHA256(password: passphrase, salt: salt, iterations: 600_000)
+        let plain = try VaultCrypto.open(Data(bytes.dropFirst(header)), using: SymmetricKey(data: key))
+        let legacyKey = try VaultCrypto.pbkdf2SHA256(password: "1234", salt: salt, iterations: 60_000)
+        var legacy = PrivateVaultBackup.encryptionMagic + salt + Data([0, 0, 234, 96])
+        legacy.append(try VaultCrypto.seal(plain, using: SymmetricKey(data: legacyKey)))
+        let legacyDir = paths.stagingDir.appendingPathComponent(UUID().uuidString)
+        let restored = try await PrivateVaultBackup.decryptPayload(legacy, passphrase: "1234", into: legacyDir)
+        XCTAssertEqual(restored.manifest.bookCount, 1)
+        try FileManager.default.removeItem(at: legacyDir)
 
         bytes[bytes.count - 1] ^= 0x01
         let damaged = try makeTemporaryFile(name: "损坏.lrvault", data: bytes)
@@ -582,14 +623,14 @@ final class PrivateVaultTests: XCTestCase {
         )
         sourceEnv.lockPrivateVault()
 
-        let passphrase = "独立口令2026"
+        let passphrase = "独立备份口令2026"
         let backupURL = try await BackupService.export(
             database: sourceEnv.database,
             paths: sourcePaths,
             includePrivateVault: true,
             privateVault: sourceStore,
             privatePassphrase: passphrase,
-            privateBackupIterations: 1_200
+            privateBackupIterations: 600_000
         )
         defer { try? FileManager.default.removeItem(at: backupURL) }
 
@@ -670,14 +711,14 @@ final class PrivateVaultTests: XCTestCase {
         sourceEnv.importFiles([privateURL])
         await waitForImport(sourceEnv)
         sourceEnv.lockPrivateVault()
-        let passphrase = "回滚口令2026"
+        let passphrase = "回滚备份口令2026"
         let backupURL = try await BackupService.export(
             database: sourceEnv.database,
             paths: sourcePaths,
             includePrivateVault: true,
             privateVault: sourceStore,
             privatePassphrase: passphrase,
-            privateBackupIterations: 1_000
+            privateBackupIterations: 600_000
         )
         defer { try? FileManager.default.removeItem(at: backupURL) }
 

@@ -23,6 +23,10 @@ final class LocalOnlyHTTPClient: HTTPClient {
 }
 
 final class BookImporter: @unchecked Sendable {
+    static var indexNewBooks: Bool {
+        UserDefaults.standard.object(forKey: "autoIndexSearchOnImport") as? Bool ?? true
+    }
+
     private let paths: LibraryPaths
     private let database: AppDatabase
     private let privateVault: PrivateVaultStore?
@@ -33,12 +37,12 @@ final class BookImporter: @unchecked Sendable {
         self.privateVault = privateVault
     }
 
-    func importFile(at sourceURL: URL, buildSearchIndex: Bool = true) async throws -> Book {
+    func importFile(at sourceURL: URL, buildSearchIndex: Bool = BookImporter.indexNewBooks) async throws -> Book {
         let outcome = try await importFileWithOutcome(at: sourceURL, buildSearchIndex: buildSearchIndex)
         return outcome.book
     }
 
-    func importFileWithOutcome(at sourceURL: URL, buildSearchIndex: Bool = true) async throws -> ImportOutcome {
+    func importFileWithOutcome(at sourceURL: URL, buildSearchIndex: Bool = BookImporter.indexNewBooks) async throws -> ImportOutcome {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
 
@@ -50,6 +54,10 @@ final class BookImporter: @unchecked Sendable {
             throw LibraryError.importFailed("找不到文件")
         }
 
+        let sourceSize = try sourceURL.resourceValues(forKeys: [.fileSizeKey]).fileSize
+        guard let sourceSize, sourceSize <= BatchImportService.maxBookFileSize else {
+            throw LibraryError.importFailed("无法核对文件大小或文件超过 512 MB 上限。")
+        }
         try paths.prepare()
         let workspace = paths.importWorkspace(privateMode: privateVault != nil, batch: false)
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: false)
@@ -64,9 +72,15 @@ final class BookImporter: @unchecked Sendable {
         let attributes = try FileManager.default.attributesOfItem(atPath: stagingURL.path)
         let fileSize = (attributes[.size] as? NSNumber)?.int64Value ?? 0
         guard fileSize > 0 else { throw LibraryError.emptyFile }
+        guard fileSize <= BatchImportService.maxBookFileSize else {
+            throw LibraryError.importFailed("文件超过 512 MB 上限。")
+        }
 
         let fileHash = try Self.sha256Hex(of: stagingURL)
         if let existing = try database.book(hash: fileHash) {
+            if try database.archivedIDs().contains(existing.id) {
+                throw LibraryError.importFailed("此书位于「设置与备份 → 扫描与合并 → 已合并原件」，可选择「重新放回书架」。")
+            }
             return ImportOutcome(book: existing, isNew: false)
         }
 
@@ -161,7 +175,7 @@ final class BookImporter: @unchecked Sendable {
         )
 
         do {
-            try database.insertImportedBook(book: book, chapters: parsed.chapters, segments: buildSearchIndex ? parsed.segments : [], txtIndex: txtIndex)
+            try database.insertImportedBook(book: book, chapters: parsed.chapters, segments: buildSearchIndex ? parsed.segments : [], txtIndex: txtIndex, indexEnabled: buildSearchIndex)
         } catch {
             if let privateVault {
                 privateVault.removeEncryptedFile(named: storedFileName)
@@ -235,7 +249,7 @@ final class BookImporter: @unchecked Sendable {
 
     // MARK: - EPUB
 
-    private func parseEPUB(url: URL, fallbackTitle: String) async throws -> ParsedImport {
+    static func openEPUB(url: URL) async throws -> Publication {
         let httpClient = LocalOnlyHTTPClient()
         let retriever = AssetRetriever(httpClient: httpClient)
         let parser = DefaultPublicationParser(
@@ -276,6 +290,11 @@ final class BookImporter: @unchecked Sendable {
             throw LibraryError.drmProtected
         }
 
+        return publication
+    }
+
+    private func parseEPUB(url: URL, fallbackTitle: String) async throws -> ParsedImport {
+        let publication = try await Self.openEPUB(url: url)
         let rawTitle = publication.metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = rawTitle.isEmpty ? fallbackTitle : rawTitle
         let authors = publication.metadata.authors.map(\.name).filter { !$0.isEmpty }

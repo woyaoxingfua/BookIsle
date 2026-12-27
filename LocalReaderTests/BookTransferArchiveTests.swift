@@ -35,6 +35,21 @@ final class BookTransferArchiveTests: XCTestCase {
         }
     }
 
+    func testChunkBudgetRejectsExcessBeforeWriteAndRejectsShortOutput() async throws {
+        let file = try temporaryDirectory().appendingPathComponent("payload")
+        let sink = try BookTransferArchive.Sink(url: file, size: 4)
+        try await sink.consume(Data([1, 2]))
+        do {
+            try await sink.consume(Data([3, 4, 5]))
+            XCTFail("超额分块不应落盘")
+        } catch BookTransferArchive.Failure.limit {}
+        do {
+            try await sink.finish()
+            XCTFail("未达到声明长度也应失败")
+        } catch BookTransferArchive.Failure.checksum {}
+        XCTAssertEqual(try Data(contentsOf: file), Data([1, 2]))
+    }
+
     func testRoundTripRootAndNestedFilesIncludingMultiChunkData() async throws {
         let directory = try temporaryDirectory()
         let input = directory.appendingPathComponent("input")

@@ -125,7 +125,7 @@ final class BookTransferServiceTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: urls[0].deletingLastPathComponent()) }
         let importer = BookImporter(paths: a.paths, database: a.database)
         let pdf = try await importer.importFile(at: urls[2])
-        let epub = try await importer.importFile(at: urls[1])
+        let epub = try await importer.importFile(at: urls[1], buildSearchIndex: false)
         let page = ReadingLocator.pdf(PDFLocator(pageIndex: 0, progression: 0))
         let rect = PDFRect(x: 0.1, y: 0.5, width: 0.4, height: 0.05)
         try a.database.addHighlight(Highlight(bookId: pdf.id, locator: page, quote: "星河", pdfRects: [rect]))
@@ -143,9 +143,12 @@ final class BookTransferServiceTests: XCTestCase {
         let progress = try XCTUnwrap(b.database.loadProgress(bookId: novel.id))
         XCTAssertEqual(progress.progression, 0.1)
         XCTAssertFalse(String(decoding: progress.locator.epubData, as: UTF8.self).contains("私有片段"))
-        var invalid = try b.database.exportTransferRecords(for: doc, progress: false, bookmarks: false, highlights: true)
+        try b.database.clearSearchIndex()
+        let again = try await b.previewTransfer(out.url)
+        XCTAssertTrue(again.items.allSatisfy { $0.unavailableReason == nil })
+        var invalid = try await b.database.exportTransferRecords(for: doc, progress: false, bookmarks: false, highlights: true)
         invalid.highlights[0].pdfRects = [PDFRect(x: 0.8, y: 0, width: 0.4, height: 0.1)]
-        XCTAssertThrowsError(try b.database.mergeTransferRecords(invalid, into: doc))
+        do { try await b.database.mergeTransferRecords(invalid, into: doc); XCTFail("越界批注应拒绝") } catch {}
         XCTAssertEqual(try b.database.highlights(bookId: doc.id).count, 1)
     }
 

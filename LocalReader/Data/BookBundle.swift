@@ -51,4 +51,7 @@ struct BookBundle: Codable {
     let segments: [StoredSearchSegment]
     var txtIndexData: Data?
     var tags: [String]? = nil
+    var chapterRule: Data? = nil
+    var indexEnabled: Bool? = nil
+    var privateRules: [TXTRenderRule]? = nil
 }

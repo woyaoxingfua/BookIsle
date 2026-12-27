@@ -22,6 +22,52 @@ final class Library250Tests: XCTestCase {
 
     let body = "第一章 春日\n" + String(repeating: "夜雨初歇，桥下有鱼。🍃\n", count: 14)
 
+    func testChapterRuleOnlyChangesSelectedBookAndSurvivesVaultMove() async throws {
+        let env = try makeEnv()
+        let a = try await add(env, "分章甲", String(repeating: body, count: 12))
+        let b = try await add(env, "分章乙", body + "另一本")
+        let original = try env.database.chapters(bookId: b.id)
+        var config = TXTChapterRuleConfig()
+        config.mode = .fixedLength
+        config.fixedLength = 200
+        let applied = await env.applyChapterRule(config, to: a)
+        XCTAssertTrue(applied)
+        XCTAssertEqual(env.chapterConfig(for: a.id), config)
+        XCTAssertEqual(env.chapterConfig(for: b.id), .default)
+        XCTAssertEqual(try env.database.chapters(bookId: b.id), original)
+        let text = try TXTParser.normalizedText(contentsOf: env.readerFileURL(for: a))
+        let expected = TXTChapterDetector.detect(in: text, config: config).chapters
+        XCTAssertEqual(try env.database.chapters(bookId: a.id), expected)
+        let moved = await env.moveBookToPrivate(bookId: a.id)
+        XCTAssertTrue(moved)
+        try env.enterPrivateVault()
+        XCTAssertEqual(env.chapterConfig(for: a.id), config)
+        XCTAssertEqual(try env.database.chapters(bookId: a.id), expected)
+        env.lockPrivateVault()
+    }
+
+    func testUnchangedVaultSkipsSnapshotAndStaleWorkerCannotPublish() throws {
+        let env = try makeEnv()
+        let store = try PrivateVaultStore(paths: env.paths, key: SymmetricKey(size: .bits256))
+        let session = try store.openSession()
+        defer { session.closeAndCleanup() }
+        try session.persist()
+        let first = try Data(contentsOf: store.encryptedDatabaseURL)
+        try session.persist()
+        XCTAssertEqual(try Data(contentsOf: store.encryptedDatabaseURL), first)
+        let generation = session.writeGeneration
+        try session.database.clearSearchIndex()
+        try session.database.dbQueue.write { db in
+            try db.execute(sql: "CREATE TABLE dirty_test (value INTEGER)")
+            try db.execute(sql: "INSERT INTO dirty_test VALUES (1)")
+        }
+        session.invalidateBackgroundWrites()
+        try session.persistInBackground(generation: generation)
+        XCTAssertEqual(try Data(contentsOf: store.encryptedDatabaseURL), first)
+        try session.persistInBackground(generation: session.writeGeneration)
+        XCTAssertNotEqual(try Data(contentsOf: store.encryptedDatabaseURL), first)
+    }
+
     func testShareUpdateAndRestoreWithAnnotations() async throws {
         let env = try makeEnv()
         let old = try await add(env, "长夜", body)
@@ -118,14 +164,33 @@ final class Library250Tests: XCTestCase {
         XCTAssertNil(blocked)
         XCTAssertEqual(try env.database.book(id: book.id)?.fileHash, book.fileHash)
         XCTAssertEqual(env.highlights(for: book.id).first?.quote, "批注")
+        let keyName = "autoIndexSearchOnImport"
+        let previous = UserDefaults.standard.object(forKey: keyName)
+        defer { UserDefaults.standard.set(previous, forKey: keyName) }
+        UserDefaults.standard.set(false, forKey: keyName)
         let count = await env.commitPermanentTXTReplace(book: book, find: "夜雨", replace: "风", isRegex: false)
+        XCTAssertGreaterThan(try env.database.searchSegmentCount(), 0)
         XCTAssertEqual(count, 28)
         let current = try XCTUnwrap(env.books.first)
-        let records = try env.database.exportTransferRecords(for: current, progress: true, bookmarks: true, highlights: true)
+        let records = try await env.database.exportTransferRecords(for: current, progress: true, bookmarks: true, highlights: true)
         XCTAssertNotNil(records.progress)
         guard case let .txt(saved)? = records.bookmarks.first?.locator else { return XCTFail() }
         XCTAssertEqual(saved.currentAbsoluteUTF16, start - 14)
         XCTAssertEqual(records.highlights.first?.note, "原笔记")
+    }
+
+    func testOversizeImportRejectedBeforeCopy() async throws {
+        let env = try makeEnv()
+        let url = env.paths.root.appendingPathComponent("oversized.txt")
+        try Data().write(to: url)
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(BatchImportService.maxBookFileSize) + 1)
+        try handle.close()
+        do {
+            _ = try await BookImporter(paths: env.paths, database: env.database).importFile(at: url)
+            XCTFail("应拒绝超大文件")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("512 MB")) }
+        XCTAssertEqual(try env.database.bookCount(), 0)
     }
 
     func testArchiveBlocksTransferDuringPreviewAndApply() async throws {
@@ -143,6 +208,11 @@ final class Library250Tests: XCTestCase {
         try await env.performMerge(.pair(XCTUnwrap(scan.pairs.first { $0.kind == .update })))
         let result = try await env.applyTransfer(initial, selected: [id], replaceProgress: [])
         XCTAssertTrue(result.contains("失败 1"), result)
+        do {
+            let url = env.paths.root.appendingPathComponent("书籍原版.txt")
+            _ = try await BookImporter(paths: env.paths, database: env.database).importFile(at: url)
+            XCTFail("应提示已归档")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("重新放回书架")) }
         let after = try await env.previewTransfer(file.url)
         XCTAssertTrue(after.items.first?.unavailableReason?.contains("放回书架") == true)
     }

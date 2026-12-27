@@ -31,7 +31,7 @@ struct RootView: View {
     @State private var noteIDs: [String] = []
     @State private var activeSheet: RootSheet?
     @State private var showImportPicker = false
-    @State private var privateBackgroundedAt: Date?
+    @State private var privateInactiveSince: Date?
     @AppStorage("vaultTimeoutSeconds") private var vaultTimeout = 60
     @AppStorage("vaultPromptOnReturn") private var promptOnReturn = false
     @State private var returningFromTimeout = false
@@ -261,7 +261,6 @@ struct RootView: View {
                 handlePrivateVaultWillResignActive()
             case .background:
                 handlePrivateVaultWillResignActive()
-                if env.isPrivateMode && privateBackgroundedAt == nil { privateBackgroundedAt = Date() }
             case .active:
                 handlePrivateVaultDidBecomeActive()
             @unknown default:
@@ -284,7 +283,7 @@ struct RootView: View {
                 readerRoute = nil
                 activeSheet = nil
                 noteIDs = []
-                privateBackgroundedAt = nil
+                privateInactiveSince = nil
                 if !returningFromTimeout { PrivacyShieldWindowManager.shared.hide() }
             }
         }
@@ -334,13 +333,15 @@ struct RootView: View {
     private func handlePrivateVaultWillResignActive() {
         guard env.isPrivateMode else { return }
         PrivacyShieldWindowManager.shared.show()
+        guard privateInactiveSince == nil else { return }
+        privateInactiveSince = Date()
         env.privateVaultWillResignActive()
     }
 
     private func handlePrivateVaultDidBecomeActive() {
         guard !returningFromTimeout else { return }
-        if let backgroundedAt = privateBackgroundedAt {
-            privateBackgroundedAt = nil
+        if let backgroundedAt = privateInactiveSince {
+            privateInactiveSince = nil
             if env.isPrivateMode,
                VaultAutoLockPolicy.shouldLock(backgroundedAt: backgroundedAt, now: Date(),
                    timeout: TimeInterval(VaultAutoLockPolicy.choices.contains(vaultTimeout) ? vaultTimeout : 60))

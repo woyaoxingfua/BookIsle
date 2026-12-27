@@ -32,12 +32,11 @@ enum TXTRevisionZipExtractor {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("lr-txt-rev-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        var completed = false
+        defer { if !completed { try? FileManager.default.removeItem(at: tempDir) } }
         let outURL = tempDir.appendingPathComponent("revision.txt")
-        let checksum = try await archive.extract(target, to: outURL)
-        guard checksum == target.checksum else {
-            try? FileManager.default.removeItem(at: tempDir)
-            throw LibraryError.invalidBackup("压缩包校验失败")
-        }
+        try await BookTransferArchive.extractBackupFile(archive, target, to: outURL)
+        completed = true
         return outURL
     }
 }

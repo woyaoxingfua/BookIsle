@@ -142,7 +142,7 @@ struct BookTransferRecords: Codable, Equatable {
     }
 }
 
-private enum TransferRecordError: LocalizedError {
+enum TransferRecordError: LocalizedError {
     case wrongEdition, invalid, missingFile
     var errorDescription: String? {
         switch self {
@@ -161,17 +161,17 @@ extension AppDatabase {
     }
 
     func exportTransferRecords(for book: Book, progress: Bool, bookmarks: Bool, highlights: Bool,
-                               fileURL: URL? = nil) throws -> BookTransferRecords {
-        let records = try dbQueue.read { db in
+                               fileURL: URL? = nil) async throws -> BookTransferRecords {
+        let records = try await dbQueue.read { db in
             try Self.readTransfer(db, book: book, progress: progress, bookmarks: bookmarks, highlights: highlights)
         }
-        try validateTransferRecords(records, for: book, fileURL: fileURL)
+        try await validateTransferRecords(records, for: book, fileURL: fileURL)
         return records
     }
 
-    /// Validate against the destination's actual bytes and local index. A vault
+    /// Validate against the destination's actual bytes and package resources. A vault
     /// caller must provide its own session-scoped plaintext URL.
-    func validateTransferRecords(_ records: BookTransferRecords, for book: Book, fileURL: URL? = nil) throws {
+    func validateTransferRecords(_ records: BookTransferRecords, for book: Book, fileURL: URL? = nil) async throws {
         try records.validate(for: book)
         guard let current = try self.book(id: book.id), current.fileName == book.fileName,
               current.fileHash == book.fileHash, current.format == book.format, current.fileSize == book.fileSize
@@ -217,17 +217,14 @@ extension AppDatabase {
             }
             for item in records.highlights { try Self.checkPDFAnnotation(item, in: pdf) }
         case .epub:
-            // Only resources indexed from this edition count. Avoid guessing
-            // the destination of a fixed-layout resource with no local evidence.
+            let publication = try await BookImporter.openEPUB(url: url)
             var needed = try Set(locations.map { try BookTransferRecords.epubResource($0.epubData) })
-            try dbQueue.read { db in
-                let cursor = try Data.fetchCursor(db, sql: "SELECT locator_json FROM search_segments WHERE book_id = ?",
-                                                  arguments: [book.id])
-                while !needed.isEmpty, let data = try cursor.next() {
-                    guard case .epub(let bytes) = try ReadingLocator.decode(data),
-                          let resource = try? BookTransferRecords.epubResource(bytes) else { continue }
-                    needed.remove(resource)
-                }
+            for link in publication.readingOrder + publication.resources {
+                try Task.checkCancellation()
+                guard let path = URLComponents(string: link.href)?.path, needed.contains(path),
+                      publication.get(link) != nil else { continue }
+                needed.remove(path)
+                if needed.isEmpty { break }
             }
             guard needed.isEmpty else { throw TransferRecordError.invalid }
         }
@@ -261,9 +258,9 @@ extension AppDatabase {
     /// A single transaction per book. Equal content is skipped regardless of
     /// source ID, while an ID collision with a changed note creates a new row.
     func mergeTransferRecords(_ records: BookTransferRecords, into book: Book, replaceProgress: Bool = false,
-                              fileURL: URL? = nil, expectedProgress: BookTransferRecords.Progress? = nil) throws {
-        try validateTransferRecords(records, for: book, fileURL: fileURL)
-        try dbQueue.write { db in
+                              fileURL: URL? = nil, expectedProgress: BookTransferRecords.Progress? = nil) async throws {
+        try await validateTransferRecords(records, for: book, fileURL: fileURL)
+        try await dbQueue.write { db in
             let current = try Self.readTransfer(db, book: book, progress: records.progress != nil,
                                                 bookmarks: !records.bookmarks.isEmpty, highlights: !records.highlights.isEmpty)
             if let progress = records.progress, replaceProgress || current.progress == nil {

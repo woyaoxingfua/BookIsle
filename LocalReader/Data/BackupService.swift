@@ -254,7 +254,7 @@ enum BackupService {
             guard entry.type == .file else {
                 throw LibraryError.invalidBackup("备份中包含不支持的链接文件")
             }
-            guard entry.uncompressedSize <= 1_500_000_000 else {
+            guard entry.uncompressedSize <= (entry.path == manifestName ? 1_048_576 : 1_500_000_000) else {
                 throw LibraryError.invalidBackup("备份体积异常")
             }
             let (nextTotal, overflow) = totalSize.addingReportingOverflow(entry.uncompressedSize)
@@ -295,10 +295,7 @@ enum BackupService {
                 try fm.createDirectory(at: destination, withIntermediateDirectories: true)
             } else {
                 try? fm.removeItem(at: destination)
-                let checksum = try await archive.extract(entry, to: destination)
-                guard checksum == entry.checksum else {
-                    throw LibraryError.invalidBackup("归档条目校验失败：\(path)")
-                }
+                try await BookTransferArchive.extractBackupFile(archive, entry, to: destination)
             }
         }
 
@@ -605,10 +602,7 @@ enum BackupService {
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: directory) }
         let destination = directory.appendingPathComponent(manifestName)
-        let checksum = try await archive.extract(entry, to: destination)
-        guard checksum == entry.checksum else {
-            throw LibraryError.invalidBackup("归档条目校验失败：\(manifestName)")
-        }
+        try await BookTransferArchive.extractBackupFile(archive, entry, to: destination)
         let data = try Data(contentsOf: destination)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

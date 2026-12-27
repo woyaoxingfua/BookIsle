@@ -137,6 +137,10 @@ enum TXTChapterDetector {
 
     static func validatePattern(_ pattern: String) -> String? {
         guard !pattern.isEmpty else { return "正则表达式不能为空" }
+        guard pattern.utf16.count <= 512 else { return "正则表达式不能超过 512 个字符" }
+        if pattern.range(of: #"\([^()]*[+*][^()]*\)[+*]"#, options: .regularExpression) != nil {
+            return "请避免嵌套的重复匹配，以免预览耗时过长"
+        }
         do {
             _ = try NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines])
             return nil
@@ -158,14 +162,16 @@ enum TXTChapterDetector {
 
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { continue }
-            let matches = regex.matches(in: text, range: fullRange)
-            for match in matches {
+            guard !Task.isCancelled else { return [] }
+            regex.enumerateMatches(in: text, options: [.reportProgress], range: fullRange) { match, _, stop in
+                if Task.isCancelled { stop.pointee = true; return }
+                guard let match, match.range.length <= maxTitleLength * 8 else { return }
                 let raw = ns.substring(with: match.range)
                 let title = raw
                     .replacingOccurrences(of: "\r", with: " ")
                     .replacingOccurrences(of: "\n", with: " ")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard title.count >= minTitleLength, title.count <= maxTitleLength else { continue }
+                guard title.count >= minTitleLength, title.count <= maxTitleLength else { return }
                 candidates.append((match.range.location, match.range.length, title))
             }
         }

@@ -5,6 +5,7 @@ struct BookTransferExportView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var choices: [BookTransferSelection]
     @State private var output: BookTransferOutput?
+    @State private var pending: BookTransferOutput?
     @State private var confirm = false
     @State private var busy = false
     @State private var issue: String?
@@ -41,6 +42,11 @@ struct BookTransferExportView: View {
                         }
                     }
                 }
+                if let pending {
+                    Text("加密 PDF 无法核对阅读记录，已跳过以下书籍的记录。选择仅数据的书籍不会包含在存档中。")
+                    Text(pending.skippedPDFs.joined(separator: "、"))
+                    Button("继续分享已准备的内容") { output = pending; self.pending = nil }
+                }
                 if let issue { Text(issue).foregroundStyle(.red) }
             }
             .disabled(busy)
@@ -67,6 +73,9 @@ struct BookTransferExportView: View {
         }
         .interactiveDismissDisabled(busy)
         .onChange(of: ObjectIdentifier(env.database)) { _, _ in dismiss() }
+        .onChange(of: choices.map { "\($0.id)-\($0.mode)-\($0.progress)-\($0.bookmarks)-\($0.highlights)-\($0.cover)" }) { _, _ in
+            pending = nil
+        }
     }
 
     private func applyToAll(_ first: BookTransferSelection) {
@@ -87,7 +96,9 @@ struct BookTransferExportView: View {
         Task {
             defer { busy = false }
             do {
-                output = try await env.exportSelection(choices)
+                pending = nil
+                let file = try await env.exportSelection(choices)
+                if file.skippedPDFs.isEmpty { output = file } else { pending = file }
             } catch {
                 issue = (error as? BookTransferError)?.localizedDescription ?? "生成文件失败，请检查可用空间。"
             }
@@ -162,7 +173,9 @@ struct BookTransferImportView: View {
                     Task {
                         defer { busy = false; self.preview = nil }
                         do { result = try await env.applyTransfer(preview, selected: selected, replaceProgress: replace) }
-                        catch { result = "导入失败，请重新选择存档。" }
+                        catch let error as BookTransferError { result = error.localizedDescription }
+                        catch let error as TransferRecordError { result = error.localizedDescription }
+                        catch { result = "导入失败，请检查存档完整性和可用空间。" }
                     }
                 }
             }

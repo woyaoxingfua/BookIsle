@@ -26,7 +26,11 @@ enum PrivateVaultBackup {
     static let filesDirectoryName = "Files"
     static let coversDirectoryName = "Covers"
     static let encryptionMagic = Data("LRPV1".utf8)
-    static let defaultPBKDF2Iterations = VaultCrypto.defaultPBKDF2Iterations
+    static let defaultPBKDF2Iterations = 600_000
+
+    static func acceptsNewPassphrase(_ value: String) -> Bool {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).count >= 10
+    }
 
     struct EncryptedPayload {
         let data: Data
@@ -38,9 +42,10 @@ enum PrivateVaultBackup {
         passphrase: String,
         iterations: Int = defaultPBKDF2Iterations
     ) async throws -> EncryptedPayload {
-        guard !passphrase.isEmpty else {
-            throw LibraryError.invalidBackup("包含私密库的备份需要设置独立口令")
+        guard acceptsNewPassphrase(passphrase) else {
+            throw LibraryError.invalidBackup("独立备份口令至少需要 10 个字符，首尾空白不计入长度。")
         }
+        guard (defaultPBKDF2Iterations...1_000_000).contains(iterations) else { throw VaultCryptoError.invalidKey }
         let fm = FileManager.default
         // Include interrupted cleartext exports in the startup session cleanup.
         let tempRoot = privateVault.paths.stagingDir.appendingPathComponent(
@@ -198,7 +203,7 @@ enum PrivateVaultBackup {
         for entry in entries {
             try Task.checkCancellation()
             if entry.type != .directory {
-                guard entry.uncompressedSize <= 1_500_000_000 else {
+                guard entry.uncompressedSize <= (entry.path == manifestName ? 1_048_576 : 1_500_000_000) else {
                     throw LibraryError.invalidBackup("私密归档单文件体积异常")
                 }
                 let (nextTotal, overflow) = totalUncompressed.addingReportingOverflow(entry.uncompressedSize)
@@ -232,10 +237,7 @@ enum PrivateVaultBackup {
                 try fm.createDirectory(at: destination, withIntermediateDirectories: true)
             } else {
                 try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                let checksum = try await archive.extract(entry, to: destination)
-                guard checksum == entry.checksum else {
-                    throw LibraryError.invalidBackup("私密归档条目校验失败：\(trimmedPath)")
-                }
+                try await BookTransferArchive.extractBackupFile(archive, entry, to: destination)
             }
         }
 

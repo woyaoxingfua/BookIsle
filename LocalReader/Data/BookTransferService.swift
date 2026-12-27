@@ -1,3 +1,4 @@
+import PDFKit
 import Foundation
 import ImageIO
 
@@ -14,13 +15,14 @@ struct BookTransferSelection: Identifiable {
 }
 
 enum BookTransferError: LocalizedError {
-    case empty, invalid, changed, missing, busy, noRecords, tooLarge, io
+    case empty, invalid, changed, missing, busy, noRecords, tooLarge, io, lockedPDF
 
     var errorDescription: String? {
         switch self {
         case .empty: return "请至少选择一本书。"
         case .invalid: return "存档格式不受支持，或文件内容与清单不一致。"
-        case .changed: return "书库或书籍已经变化，请重新选择。"
+        case .lockedPDF: return "加密 PDF 无法在导出时核对阅读记录，请选择仅原书。"
+        case .changed: return "书籍或阅读进度已变化，请重新预览后再操作。"
         case .missing: return "未找到完全相同的原书，请先导入对应版本。"
         case .busy: return "请在普通书架空闲时操作。"
         case .noRecords: return "有仅导出数据的书没有所选记录，请调整导出范围。"
@@ -44,7 +46,9 @@ private final class TransferWorkspace {
 final class BookTransferOutput: Identifiable {
     let url: URL
     private let workspace: TransferWorkspace
-    fileprivate init(url: URL, workspace: TransferWorkspace) {
+    let skippedPDFs: [String]
+    fileprivate init(url: URL, workspace: TransferWorkspace, skippedPDFs: [String] = []) {
+        self.skippedPDFs = skippedPDFs
         self.url = url
         self.workspace = workspace
     }
@@ -162,6 +166,7 @@ enum BookTransferService {
         try fm.createDirectory(at: payload, withIntermediateDirectories: false)
         let raw = choices.allSatisfy { $0.mode == .bookOnly }
         var recordsTotal: Int64 = 0
+        var skippedPDFs: [String] = []
         var manifest: [TransferManifest.Entry] = []
         for (i, choice) in choices.enumerated() {
             try Task.checkCancellation()
@@ -178,6 +183,12 @@ enum BookTransferService {
             }
             guard !book.title.isEmpty, book.title.utf8.count <= 8192, book.author.utf8.count <= 8192 else {
                 throw BookTransferError.invalid
+            }
+            let wantsRecords = choice.mode != .bookOnly && (choice.progress || choice.bookmarks || choice.highlights)
+            let locked = wantsRecords && book.format == .pdf && PDFDocument(url: source)?.isLocked == true
+            if locked {
+                skippedPDFs.append(book.title)
+                if choice.mode == .dataOnly { continue }
             }
             let id = UUID().uuidString.lowercased()
             let prefix = "books/\(id)/"
@@ -196,8 +207,8 @@ enum BookTransferService {
                 file = try describe(name, limit: BatchImportService.maxBookFileSize)
                 guard file?.sha256 == book.fileHash else { throw BookTransferError.changed }
             }
-            if choice.mode != .bookOnly && (choice.progress || choice.bookmarks || choice.highlights) {
-                let data = try db.exportTransferRecords(for: book, progress: choice.progress,
+            if wantsRecords && !locked {
+                let data = try await db.exportTransferRecords(for: book, progress: choice.progress,
                                                         bookmarks: choice.bookmarks, highlights: choice.highlights)
                 if data.progress != nil || !data.bookmarks.isEmpty || !data.highlights.isEmpty {
                     try JSONEncoder().encode(data).write(to: payload.appendingPathComponent(prefix + "records.json"))
@@ -219,6 +230,7 @@ enum BookTransferService {
                                   cover: cover, recipe: cover == nil ? nil : book.coverRecipe))
         }
         if !raw {
+            guard !manifest.isEmpty else { throw BookTransferError.lockedPDF }
             let body = TransferManifest(version: 1, created: Date(), items: manifest)
             let data = try JSONEncoder().encode(body)
             guard data.count <= maxManifest else { throw BookTransferError.tooLarge }
@@ -226,7 +238,7 @@ enum BookTransferService {
         }
         let out = work.root.appendingPathComponent(raw ? "原书.zip" : "阅读存档.lrbook")
         try await BookTransferArchive.pack(directory: payload, to: out)
-        return BookTransferOutput(url: out, workspace: work)
+        return BookTransferOutput(url: out, workspace: work, skippedPDFs: skippedPDFs)
     }
 
     static func preview(_ url: URL, paths: LibraryPaths, database db: AppDatabase) async throws -> BookTransferPreview {
@@ -292,7 +304,8 @@ enum BookTransferService {
                 } else if local.format != entry.format || local.fileSize != entry.fileSize {
                     issue = "原书格式或长度不符。"
                 } else if let records {
-                    do { try db.validateTransferRecords(records, for: local) }
+                    do { try await db.validateTransferRecords(records, for: local) }
+                    catch let error as TransferRecordError { issue = error.localizedDescription }
                     catch { issue = "无法核对阅读数据，已跳过。" }
                 } else {
                     issue = "这本书已在书库中。"
@@ -320,6 +333,7 @@ enum BookTransferService {
         guard preview.owner === db, !selected.isEmpty,
               selected.isSubset(of: Set(preview.entries.map { $0.entry.id })) else { throw BookTransferError.changed }
         var added = 0, merged = 0, failed = 0
+        var reasons = [String]()
         for item in preview.entries where selected.contains(item.entry.id) {
             if Task.isCancelled { break }
             do {
@@ -327,17 +341,23 @@ enum BookTransferService {
                 guard current?.id == item.localID else { throw BookTransferError.changed }
                 if let current, let records = item.records {
                     let replace = replaceProgress.contains(item.entry.id)
-                    try db.mergeTransferRecords(records, into: current, replaceProgress: replace,
+                    try await db.mergeTransferRecords(records, into: current, replaceProgress: replace,
                                                 expectedProgress: item.previousProgress)
                     merged += 1
                 } else {
                     try await insert(item, paths: paths, db: db, work: preview.workspace)
                     added += 1
                 }
-            } catch { failed += 1 }
+            } catch {
+                failed += 1
+                let message = (error as? BookTransferError)?.localizedDescription
+                    ?? (error as? TransferRecordError)?.localizedDescription
+                    ?? "无法读取或写入书籍，请检查存档与可用空间。"
+                if reasons.count < 3 { reasons.append("《\(item.entry.title)》\(message)") }
+            }
         }
         let skipped = preview.items.count - added - merged - failed
-        return "新增 \(added) 本，合并 \(merged) 本，跳过 \(skipped) 本，失败 \(failed) 本。"
+        return "新增 \(added) 本，合并 \(merged) 本，跳过 \(skipped) 本，失败 \(failed) 本。" + reasons.map { "\n" + $0 }.joined()
     }
 
     /// Parse and validate against a throwaway library before publishing any
@@ -355,10 +375,10 @@ enum BookTransferService {
         defer { try? scratch.close() }
         let named = temp.root.appendingPathComponent(fileStem(meta.title) + "." + meta.format.rawValue)
         try fm.linkItem(at: file, to: named)
-        let imported = try await BookImporter(paths: temp, database: scratch).importFile(at: named)
+        let imported = try await BookImporter(paths: temp, database: scratch).importFile(at: named, buildSearchIndex: BookImporter.indexNewBooks)
         guard imported.fileHash == meta.fileHash, imported.format == meta.format else { throw BookTransferError.invalid }
         if let records = item.records {
-            try scratch.mergeTransferRecords(records, into: imported, replaceProgress: true)
+            try await scratch.mergeTransferRecords(records, into: imported, replaceProgress: true)
         }
         guard let bundle = try scratch.exportBookBundle(id: imported.id) else { throw BookTransferError.invalid }
         let image = item.cover ?? temp.coverURL(named: imported.coverPath)
@@ -394,7 +414,8 @@ enum BookTransferService {
             }
             try db.insertBookBundle(BookBundle(book: book, chapters: bundle.chapters, progress: bundle.progress,
                                               bookmarks: marks, highlights: notes,
-                                              segments: bundle.segments, txtIndexData: bundle.txtIndexData))
+                                              segments: bundle.segments, txtIndexData: bundle.txtIndexData,
+                                              indexEnabled: bundle.indexEnabled))
         } catch {
             for url in staged { try? fm.removeItem(at: url) }
             throw error

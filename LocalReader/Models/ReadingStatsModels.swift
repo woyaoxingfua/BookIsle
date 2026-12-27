@@ -8,7 +8,7 @@ enum PrivateReadingStatsMode: String, Codable, CaseIterable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .totalTimeOnly: return "仅计入总时长"
+        case .totalTimeOnly: return "仅匿名汇总"
         case .excluded: return "完全不计入统计"
         }
     }

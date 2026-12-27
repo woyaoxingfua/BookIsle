@@ -46,6 +46,8 @@ struct VaultGateSheet: View {
     @State private var biometricAvailable = VaultBiometric.canUseBiometrics()
     @State private var didAttemptBiometric = false
     @State private var isWorking = false
+    @State private var cooldown = 0
+    @State private var visible = false
 
     init(
         title: String,
@@ -81,7 +83,16 @@ struct VaultGateSheet: View {
                 }
             }
             .onAppear {
+                visible = true
                 attemptBiometricIfPossible()
+            }
+            .onDisappear { visible = false }
+            .task(id: cooldown) {
+                guard cooldown > 0 else { return }
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                cooldown -= 1
+                errorMessage = cooldown > 0 ? "请在 \\(cooldown) 秒后重试。" : nil
             }
         }
     }
@@ -128,7 +139,7 @@ struct VaultGateSheet: View {
             Button("验证并继续") {
                 verifyPIN(config: config)
             }
-            .disabled(pin.isEmpty || isWorking)
+            .disabled(pin.isEmpty || isWorking || cooldown > 0)
             .accessibilityIdentifier("vault-pin-submit")
         } header: {
             Text("验证身份")
@@ -150,6 +161,7 @@ struct VaultGateSheet: View {
         isWorking = true
         let success = await VaultBiometric.authenticate(reason: "验证身份以进入隐私保险箱")
         isWorking = false
+        guard visible else { return }
         if success {
             complete()
         } else {
@@ -158,10 +170,21 @@ struct VaultGateSheet: View {
     }
 
     private func verifyPIN(config: VaultAuthConfig) {
-        if VaultAuthService.verifyPIN(pin, config: config) {
-            complete()
-        } else {
-            errorMessage = "PIN 不正确。"
+        guard !isWorking, cooldown == 0 else { return }
+        isWorking = true
+        let input = pin
+        pin = ""
+        Task {
+            let result = await VaultGateVerifier.shared.verify(input, config: config)
+            isWorking = false
+            guard visible else { return }
+            switch result {
+            case .success: complete()
+            case .failed(let seconds):
+                cooldown = seconds
+                errorMessage = seconds > 0 ? "请在 \(seconds) 秒后重试。" : "PIN 不正确。"
+            case .unavailable: errorMessage = "暂时无法验证，请解锁设备后重试。"
+            }
         }
     }
 
