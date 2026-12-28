@@ -210,6 +210,33 @@ final class LocalReaderUITests: XCTestCase {
         XCTAssertTrue(element("book-txt").waitForExistence(timeout: 8))
     }
 
+    func testPullDownBookmarkToggle() {
+        openBook("txt")
+        sleep(2)
+        // 下拉书签手势只在工具栏隐藏时生效。
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap()
+        waitForDisappearance(element("reader-close"), timeout: 4)
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25))
+        let end = start.withOffset(CGVector(dx: 0, dy: 220))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.1)
+        sleep(1)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap()
+        let bookmark = element("reader-bookmark")
+        XCTAssertTrue(bookmark.waitForExistence(timeout: 5), "未显示书签按钮")
+        XCTAssertEqual(bookmark.label, "移除书签", "下拉一次后书签应已添加")
+        captureScreenshot(named: "pulldown-bookmark-added")
+
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap()
+        waitForDisappearance(element("reader-close"), timeout: 4)
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.1)
+        sleep(1)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap()
+        XCTAssertTrue(bookmark.waitForExistence(timeout: 5), "未显示书签按钮")
+        XCTAssertEqual(bookmark.label, "添加书签", "再次下拉后书签应已移除")
+        captureScreenshot(named: "pulldown-bookmark-removed")
+        closeReader()
+    }
+
     private func closeReader() {
         let close = element("reader-close")
         if !close.exists {
@@ -461,6 +488,18 @@ final class LocalReaderUITests: XCTestCase {
         closeReader()
     }
 
+    func testEPUBReturnAfterTOCJump() {
+        openBook("epub")
+        tap(element("reader-tool-toc"))
+        tap(element("toc-第二章 归途"), timeout: 12)
+        waitForDisappearance(app.navigationBars["目录"])
+        let back = element("reader-epub-return")
+        tap(back, timeout: 12)
+        waitForDisappearance(back)
+        XCTAssertTrue(element("reader-progress-label").exists)
+        closeReader()
+    }
+
     func testEPUBPresetAndReturnToSharedSettings() {
         openBook("epub")
         sleep(4)
@@ -468,12 +507,62 @@ final class LocalReaderUITests: XCTestCase {
             tap(element("reader-tool-appearance"))
             tap(element("appearance-epub-layout"), timeout: 12)
             tap(app.buttons[option].firstMatch)
+            if option == "舒适" {
+                XCTAssertTrue(element("epub-style-preview").waitForExistence(timeout: 6))
+            } else {
+                waitForDisappearance(element("epub-style-preview"))
+            }
             closePanel(named: "阅读外观")
             sleep(4)
             XCTAssertTrue(element("reader-progress-label").exists)
             captureScreenshot(named: option == "舒适" ? "epub-comfort" : "epub-reset")
         }
         searchCurrentBook("BookIsle")
+        closeReader()
+    }
+
+    func testEPUBOriginalFontSizeReset() {
+        openBook("epub")
+        sleep(4)
+        tap(element("reader-tool-appearance"))
+        XCTAssertTrue(app.navigationBars["阅读外观"].waitForExistence(timeout: 8))
+        tap(element("appearance-epub-layout"), timeout: 10)
+        let original = element("epub-preset-original")
+        if original.waitForExistence(timeout: 3) {
+            original.tap()
+        } else {
+            let option = app.buttons["原书"].firstMatch
+            XCTAssertTrue(option.waitForExistence(timeout: 3), "未找到原书预设选项")
+            option.tap()
+        }
+        sleep(1)
+        let slider = app.sliders["appearance-font-size"].firstMatch
+        XCTAssertTrue(slider.waitForExistence(timeout: 6), "缺少字号滑杆")
+        for _ in 0..<3 where !slider.isHittable { app.swipeUp() }
+        XCTAssertTrue(slider.isHittable, "字号滑杆不可操作")
+        slider.adjust(toNormalizedSliderPosition: 0.8)
+        let reset = element("appearance-epub-font-size-reset")
+        XCTAssertTrue(reset.waitForExistence(timeout: 4), "调整字号后未出现恢复默认按钮")
+        for _ in 0..<3 where !reset.isHittable { app.swipeUp() }
+        XCTAssertTrue(reset.isHittable, "恢复默认按钮不可点击")
+        let adjusted = slider.value as? String ?? ""
+        XCTAssertTrue(adjusted.contains("pt") && !adjusted.contains("19"), "调整后字号应偏离 19 pt，实际 \(adjusted)")
+        captureScreenshot(named: "epub-font-reset-visible")
+        reset.tap()
+        // SwiftUI 条件移除的按钮对 XCTNSPredicateExpectation 容易出现假阴性，这里直接轮询 exists。
+        var resetHidden = false
+        for _ in 0..<10 {
+            if !reset.exists {
+                resetHidden = true
+                break
+            }
+            usleep(200_000)
+        }
+        XCTAssertTrue(resetHidden, "恢复默认后按钮应消失")
+        let restored = slider.value as? String ?? ""
+        XCTAssertTrue(restored.contains("19"), "恢复默认后字号应回到 19 pt，实际 \(restored)")
+        captureScreenshot(named: "epub-font-reset-restored")
+        closePanel(named: "阅读外观")
         closeReader()
     }
 

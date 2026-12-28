@@ -632,9 +632,16 @@ private struct AppearancePanel: View {
     private func selectFont(_ family: ReaderFontFamily, id: String?) {
         if bookFormat == .epub {
             let effective = epubDraft ?? EPUBTypography(inheriting: env.preferences)
-            epubDraft = effective.editing {
-                $0.fontFamily = family
-                $0.customFontID = id
+            if effective.preset == .original && effective.overridePublisherFont {
+                epubDraft = effective.editingPreservingPreset {
+                    $0.fontFamily = family
+                    $0.customFontID = id
+                }
+            } else {
+                epubDraft = effective.editing {
+                    $0.fontFamily = family
+                    $0.customFontID = id
+                }
             }
         } else {
             var next = env.preferences
@@ -686,7 +693,7 @@ private struct AppearancePanel: View {
                 if bookFormat == .epub {
                     if center.epubIsFixedLayout == false {
                         EPUBTypographyControls(inherited: env.preferences, selection: $epubDraft)
-                        if epubDraft?.preset != .original {
+                        if epubDraft?.preset != .original || epubDraft?.overridePublisherFont == true {
                             fontControls
                         }
                     } else {
@@ -1288,9 +1295,10 @@ private struct AppearancePanel: View {
     }
 }
 
-private struct AppearancePreviewLabel: UIViewRepresentable {
+struct AppearancePreviewLabel: UIViewRepresentable {
     let preferences: ReaderPreferences
     let font: UIFont
+    var epub: EPUBTypography? = nil
 
     func makeUIView(context: Context) -> UILabel {
         let label = UILabel()
@@ -1319,7 +1327,18 @@ private struct AppearancePreviewLabel: UIViewRepresentable {
         paragraph.alignment = preferences.textAlignment.nsTextAlignment
         paragraph.firstLineHeadIndent = preferences.firstLineIndent ? font.pointSize * 2 : 0
         paragraph.lineBreakMode = .byWordWrapping
-        let sample = "春江潮水连海平，海上明月共潮生。\n滟滟随波千万里，何处春江无月明。"
+        var sample = "春江潮水连海平，海上明月共潮生。\n滟滟随波千万里，何处春江无月明。"
+        if let epub {
+            // Keep the slider preview local. The real publication reflows once on dismissal.
+            paragraph.lineSpacing = 0
+            paragraph.minimumLineHeight = font.pointSize * CGFloat(epub.lineHeight)
+            paragraph.maximumLineHeight = paragraph.minimumLineHeight
+            paragraph.paragraphSpacing = font.pointSize * CGFloat(epub.paragraphSpacing)
+            paragraph.firstLineHeadIndent = epub.firstLineIndent ? 2 * font.pointSize : 0
+            paragraph.alignment = epub.justified ? .justified : .left
+            sample = "天刚亮，远处的山还笼在一层薄雾里。\n“听，船来了。”"
+            label.numberOfLines = 4
+        }
         label.attributedText = NSAttributedString(
             string: sample,
             attributes: [

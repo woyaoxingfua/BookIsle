@@ -573,6 +573,31 @@ open class EPUBNavigatorViewController: InputObservableViewController,
 
     private var spreads: [EPUBSpread] = []
 
+    /// Apply changes to the reader's status rows to preloaded pages as well.
+    public func refreshReadingInsets() {
+        guard let paginationView else { return }
+        for (_, spread) in paginationView.loadedViews {
+            (spread as? EPUBReflowableSpreadView)?.updateContentInset()
+        }
+    }
+
+    /// Only the visible spread controls BookIsle's chrome, never a preloaded neighbor.
+    public var isShowingStandaloneArtwork: Bool {
+        (paginationView?.currentView as? EPUBReflowableSpreadView)?.isIllustrationPage == true
+    }
+
+    /// Notifies BookIsle when the visible spread finishes checking standalone artwork status.
+    public var onStandaloneArtworkStateChange: ((Bool) -> Void)?
+
+    /// A rejected navigation request during loading or an animation is not an end-of-book signal.
+    public var isReadyForPageTurn: Bool {
+        state == .idle && (paginationView?.currentView as? EPUBSpreadView)?.isSpreadLoaded == true
+    }
+
+    public var isOnLastLoadedSpread: Bool {
+        isReadyForPageTurn && !spreads.isEmpty && currentSpreadIndex == spreads.count - 1
+    }
+
     /// Index of the currently visible spread.
     private var currentSpreadIndex: Int {
         paginationView?.currentIndex ?? 0
@@ -1085,6 +1110,9 @@ extension EPUBNavigatorViewController: EPUBSpreadViewDelegate {
         }
 
         await spreadView.evaluateScript("(function() {\n\(script)\n})();")
+        if paginationView?.currentView == spreadView {
+            onStandaloneArtworkStateChange?(isShowingStandaloneArtwork)
+        }
     }
 
     func spreadView(_ spreadView: EPUBSpreadView, didReceive event: PointerEvent) {
@@ -1275,6 +1303,7 @@ extension EPUBNavigatorViewController: PaginationViewDelegate {
         // otherwise, when open the publication, you may miss the first
         // invocation.
         updateCurrentLocation()
+        onStandaloneArtworkStateChange?(isShowingStandaloneArtwork)
     }
 
     func paginationView(_ paginationView: PaginationView, positionCountAtIndex index: Int) -> Int {

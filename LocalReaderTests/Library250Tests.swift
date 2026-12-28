@@ -459,23 +459,247 @@ final class Library250Tests: XCTestCase {
         }
         vc.view.layoutIfNeeded()
         try await Task.sleep(for: .milliseconds(150))
+        for _ in 0..<100 where vc.debugNativeCurlController == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pvc = try XCTUnwrap(vc.debugNativeCurlController)
+        XCTAssertEqual(vc.debugPageContainerView.frame, vc.view.bounds)
+        XCTAssertGreaterThan(vc.debugTextViewFrameInContainer.minY, 0)
+        XCTAssertLessThan(vc.debugTextViewFrameInContainer.width, vc.view.bounds.width)
+        XCTAssertEqual(pvc.transitionStyle, .pageCurl)
+        XCTAssertTrue(pvc.isDoubleSided)
         let original = vc.debugVisibleOriginalOffset
         for delta in [1, -1] {
             let start = CACurrentMediaTime()
             XCTAssertTrue(center.stepPage(by: delta))
-            let view = try XCTUnwrap(vc.debugPageContainerView.subviews.compactMap { $0 as? TXTPageCurlTransitionView }.first)
-            let setup = CACurrentMediaTime() - start
-            var frames = Set<CGFloat>()
-            for _ in 0..<100 {
-                try await Task.sleep(for: .milliseconds(10))
-                if view.superview == nil { break }
-                if view.progress > 0 && view.progress < 1 { frames.insert(view.progress) }
+            if !UIAccessibility.isReduceMotionEnabled {
+                XCTAssertFalse(pvc.view.isHidden)
             }
-            print("Curl delta=\(delta) setup_ms=\(setup * 1000) sampled_positions=\(frames.count) total_ms=\((CACurrentMediaTime() - start) * 1000)")
-            XCTAssertGreaterThan(frames.count, 1)
-            XCTAssertNil(view.superview)
+            let setup = CACurrentMediaTime() - start
+            for _ in 0..<300 where !pvc.view.isHidden {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            print("Curl delta=\(delta) setup_ms=\(setup * 1000) hidden_after_ms=\((CACurrentMediaTime() - start) * 1000)")
+            XCTAssertTrue(pvc.view.isHidden)
         }
         XCTAssertEqual(original, vc.debugVisibleOriginalOffset)
+    }
+
+    func testTXTPagedModesUseFullScreenPageContainerWithEmbeddedChrome() async throws {
+        let env = try makeEnv()
+        let book = try await add(env, "状态栏", String(repeating: body, count: 12))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        defer { previous?.makeKey() }
+        for mode in [PageTurnMode.pageCurl, .coverSmooth, .slide, .instant] {
+            var prefs = ReaderPreferences()
+            prefs.pageTurnMode = mode
+            prefs.showReaderHeader = true
+            prefs.showReaderFooter = true
+            let vc = try TXTReaderViewController(
+                fileURL: env.readerFileURL(for: book),
+                chapters: [],
+                initialLocator: nil,
+                preferences: prefs,
+                center: ReaderCommandCenter(),
+                onProgress: { _, _, _, _ in },
+                onSelection: { _ in },
+                onToggleChrome: {},
+                bookTitle: book.title,
+                chromeVisible: false
+            )
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.rootViewController = vc
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+            vc.view.layoutIfNeeded()
+            for _ in 0..<150 where vc.debugPageCount == 0 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertGreaterThan(vc.debugPageCount, 0, "mode \(mode.rawValue) should paginate")
+            XCTAssertEqual(vc.debugPageContainerView.frame, vc.view.bounds, "mode \(mode.rawValue)")
+            XCTAssertFalse(vc.debugPageStatusChromeView.isHidden, "mode \(mode.rawValue)")
+            let chrome = try XCTUnwrap(vc.debugPageStatusChromeView as? TXTPageStatusChromeView)
+            XCTAssertFalse(chrome.headerLabel.isHidden, "mode \(mode.rawValue) header should show")
+            XCTAssertFalse((chrome.headerLabel.text ?? "").isEmpty)
+            XCTAssertFalse(chrome.footerTimeLabel.isHidden, "mode \(mode.rawValue) footer time should show")
+            XCTAssertFalse(chrome.footerProgressLabel.isHidden, "mode \(mode.rawValue) footer progress should show")
+            XCTAssertFalse((chrome.footerProgressLabel.text ?? "").isEmpty)
+
+            var headerHidden = prefs
+            headerHidden.showReaderHeader = false
+            vc.update(preferences: headerHidden)
+            XCTAssertTrue(chrome.headerLabel.isHidden, "mode \(mode.rawValue) header should hide")
+            XCTAssertFalse(chrome.footerTimeLabel.isHidden, "mode \(mode.rawValue) footer should stay visible")
+
+            var footerHidden = prefs
+            footerHidden.showReaderFooter = false
+            vc.update(preferences: footerHidden)
+            XCTAssertFalse(chrome.headerLabel.isHidden, "mode \(mode.rawValue) header should stay visible")
+            XCTAssertTrue(chrome.footerTimeLabel.isHidden, "mode \(mode.rawValue) footer time should hide")
+            XCTAssertTrue(chrome.footerProgressLabel.isHidden, "mode \(mode.rawValue) footer progress should hide")
+
+            vc.update(preferences: prefs)
+            XCTAssertFalse(chrome.headerLabel.isHidden)
+            XCTAssertFalse(chrome.footerTimeLabel.isHidden)
+            vc.update(chromeVisible: true)
+            XCTAssertTrue(chrome.headerLabel.isHidden, "chromeVisible 展开菜单时应隐藏页眉")
+            XCTAssertTrue(chrome.footerTimeLabel.isHidden, "chromeVisible 展开菜单时应隐藏页脚时间")
+            XCTAssertTrue(chrome.footerProgressLabel.isHidden, "chromeVisible 展开菜单时应隐藏页脚进度")
+            vc.update(chromeVisible: false)
+            XCTAssertFalse(chrome.headerLabel.isHidden)
+            XCTAssertFalse(chrome.footerTimeLabel.isHidden)
+        }
+    }
+
+    func testInteractiveCoverAndSlideDragKeepsTransformAndCenterThroughLayout() async throws {
+        let env = try makeEnv()
+        let book = try await add(env, "拖动翻页", String(repeating: body, count: 18))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        for mode in [PageTurnMode.coverSmooth, .slide] {
+            var prefs = ReaderPreferences()
+            prefs.pageTurnMode = mode
+            let vc = try TXTReaderViewController(
+                fileURL: env.readerFileURL(for: book),
+                chapters: [],
+                initialLocator: nil,
+                preferences: prefs,
+                center: ReaderCommandCenter(),
+                onProgress: { _, _, _, _ in },
+                onSelection: { _ in },
+                onToggleChrome: {}
+            )
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+            window.rootViewController = vc
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                previous?.makeKey()
+            }
+            vc.view.layoutIfNeeded()
+            for _ in 0..<150 where vc.debugPageCount < 2 {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertGreaterThan(vc.debugPageCount, 1, "mode \(mode.rawValue) should have a next page")
+            let container = vc.debugPageContainerView
+            let width = vc.view.bounds.width
+            let origin = vc.debugCurrentPageIndex
+            let settledCenter = container.center
+            XCTAssertEqual(container.transform, .identity, "mode \(mode.rawValue)")
+
+            // 起始页向左拖动 45% 屏宽，模拟进入交互翻页并处于非 identity transform。
+            let translation = CGPoint(x: -width * 0.45, y: 0)
+            vc.debugDriveInteractivePan(
+                state: .began,
+                translation: translation,
+                velocity: CGPoint(x: -520, y: 0)
+            )
+            XCTAssertTrue(vc.debugIsInteractiveDragging, "mode \(mode.rawValue)")
+            XCTAssertNotEqual(container.transform, .identity, "mode \(mode.rawValue) should apply drag transform")
+            let dragTransform = container.transform
+            let dragCenter = container.center
+            XCTAssertEqual(dragCenter.x, settledCenter.x, accuracy: 0.5, "mode \(mode.rawValue)")
+            XCTAssertEqual(dragCenter.y, settledCenter.y, accuracy: 0.5, "mode \(mode.rawValue)")
+
+            // 插入快照后主动触发布局：不得重置 transform，也不得改写在拖动中的 center。
+            vc.view.setNeedsLayout()
+            vc.view.layoutIfNeeded()
+            XCTAssertEqual(container.transform, dragTransform, "layout must keep drag transform for \(mode.rawValue)")
+            XCTAssertEqual(container.center.x, dragCenter.x, accuracy: 0.5, "mode \(mode.rawValue)")
+            XCTAssertEqual(container.center.y, dragCenter.y, accuracy: 0.5, "mode \(mode.rawValue)")
+
+            // 松手提交翻页，动画结束后 transform 回归 identity 且切到目标页。
+            vc.debugDriveInteractivePan(
+                state: .ended,
+                translation: translation,
+                velocity: CGPoint(x: -520, y: 0)
+            )
+            for _ in 0..<150 where vc.debugHasActivePageAnimation {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertFalse(vc.debugHasActivePageAnimation, "mode \(mode.rawValue) animation should settle")
+            XCTAssertEqual(container.transform, .identity, "mode \(mode.rawValue) transform should reset after release")
+            XCTAssertEqual(container.center.x, settledCenter.x, accuracy: 0.5, "mode \(mode.rawValue)")
+            XCTAssertEqual(container.center.y, settledCenter.y, accuracy: 0.5, "mode \(mode.rawValue)")
+            XCTAssertEqual(vc.debugCurrentPageIndex, origin + 1, "mode \(mode.rawValue) should commit to target page")
+        }
+    }
+
+    func testNativeCurlDoubleSidedDataSourceInterleavesBackPages() async throws {
+        let env = try makeEnv()
+        let book = try await add(env, "双面", String(repeating: body, count: 15))
+        var prefs = ReaderPreferences()
+        prefs.pageTurnMode = .pageCurl
+        let vc = try TXTReaderViewController(
+            fileURL: env.readerFileURL(for: book),
+            chapters: [],
+            initialLocator: nil,
+            preferences: prefs,
+            center: ReaderCommandCenter(),
+            onProgress: { _, _, _, _ in },
+            onSelection: { _ in },
+            onToggleChrome: {}
+        )
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+        vc.view.layoutIfNeeded()
+        for _ in 0..<150 where vc.debugNativeCurlController == nil || vc.debugPageCount < 2 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let pvc = try XCTUnwrap(vc.debugNativeCurlController)
+        XCTAssertGreaterThan(vc.debugPageCount, 1)
+        let front0 = try XCTUnwrap(pvc.viewControllers?.first as? TXTNativeCurlLeafViewController)
+        XCTAssertEqual(front0.pageIndex, 0)
+        XCTAssertFalse(front0.isBack)
+
+        let back0 = try XCTUnwrap(vc.pageViewController(pvc, viewControllerAfter: front0) as? TXTNativeCurlLeafViewController)
+        XCTAssertEqual(back0.pageIndex, 0)
+        XCTAssertTrue(back0.isBack)
+        let front1 = try XCTUnwrap(vc.pageViewController(pvc, viewControllerAfter: back0) as? TXTNativeCurlLeafViewController)
+        XCTAssertEqual(front1.pageIndex, 1)
+        XCTAssertFalse(front1.isBack)
+
+        let backBefore = try XCTUnwrap(vc.pageViewController(pvc, viewControllerBefore: front1) as? TXTNativeCurlLeafViewController)
+        XCTAssertEqual(backBefore.pageIndex, 0)
+        XCTAssertTrue(backBefore.isBack)
+        let frontAgain = try XCTUnwrap(vc.pageViewController(pvc, viewControllerBefore: backBefore) as? TXTNativeCurlLeafViewController)
+        XCTAssertEqual(frontAgain.pageIndex, 0)
+        XCTAssertFalse(frontAgain.isBack)
+
+        XCTAssertNil(vc.pageViewController(pvc, viewControllerBefore: front0))
+        let last = vc.debugPageCount - 1
+        let lastFront = TXTNativeCurlLeafViewController(
+            pageIndex: last,
+            isBack: false,
+            image: nil,
+            backgroundColor: .white,
+            isDark: false
+        )
+        XCTAssertNil(vc.pageViewController(pvc, viewControllerAfter: lastFront))
+        let lastBack = TXTNativeCurlLeafViewController(
+            pageIndex: last,
+            isBack: true,
+            image: nil,
+            backgroundColor: .white,
+            isDark: false
+        )
+        XCTAssertNil(vc.pageViewController(pvc, viewControllerAfter: lastBack))
     }
 }
 

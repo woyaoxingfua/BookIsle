@@ -94,6 +94,7 @@ final class AppEnvironment: ObservableObject {
             UserDefaults.standard.removeObject(forKey: "librarySortOption")
             UserDefaults.standard.removeObject(forKey: "libraryFilterOption")
             UserDefaults.standard.removeObject(forKey: "epubTypography.v1")
+            UserDefaults.standard.removeObject(forKey: "epubFollowTXT")
             UserDefaults.standard.removeObject(forKey: "shelfAppearance.v1")
             UserDefaults.standard.removeObject(forKey: "privateReadingStatsMode")
             for key in ["askImportNote", "suffixAsTags", "vaultTimeoutSeconds", "vaultPromptOnReturn"] {
@@ -106,6 +107,7 @@ final class AppEnvironment: ObservableObject {
         }
         #endif
         let defaults = UserDefaults.standard
+        EPUBTypography.installDefaultIfNeeded(in: defaults)
         if
             let data = defaults.data(forKey: "readerPreferences"),
             let saved = try? JSONDecoder().decode(ReaderPreferences.self, from: data)

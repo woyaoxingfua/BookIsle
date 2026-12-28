@@ -14,6 +14,7 @@ import WebKit
 final class EPUBReflowableSpreadView: EPUBSpreadView {
     private var topConstraint: NSLayoutConstraint!
     private var bottomConstraint: NSLayoutConstraint!
+    private(set) var isIllustrationPage = false
 
     private static let reflowableScript = loadScript(named: "readium-reflowable")
 
@@ -96,19 +97,17 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         updateContentInset()
     }
 
-    private func updateContentInset() {
-        let contentInset = delegate?.spreadViewContentInset(self) ?? .zero
+    func updateContentInset() {
+        // BookIsle marks standalone artwork per document, including preloaded spreads.
+        let contentInset: UIEdgeInsets = isIllustrationPage
+            ? .zero : (delegate?.spreadViewContentInset(self) ?? .zero)
 
-        if viewModel.scroll {
-            topConstraint.constant = 0
-            bottomConstraint.constant = 0
-            scrollView.contentInset = contentInset
-
-        } else {
-            topConstraint.constant = contentInset.top
-            bottomConstraint.constant = -contentInset.bottom
-            scrollView.contentInset = .zero
-        }
+        // A scroll inset alone allows text to pass behind the persistent status rows.
+        // Use the same clipped viewport in both modes, including the visible-height
+        // measurement used by Readium when restoring a location.
+        topConstraint.constant = contentInset.top
+        bottomConstraint.constant = -contentInset.bottom
+        scrollView.contentInset = .zero
     }
 
     override func convertPointToNavigatorSpace(_ point: CGPoint) -> CGPoint {
@@ -145,6 +144,10 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
     }
 
     override func spreadDidLoad() async {
+        if case let .success(flag) = await evaluateScript("document.body.hasAttribute('data-lr-art')") {
+            isIllustrationPage = flag as? Bool == true
+            updateContentInset()
+        }
         let link = spread.first.link
         if let linkJSON = try? link.jsonString() {
             await evaluateScript("readium.link = \(linkJSON);")

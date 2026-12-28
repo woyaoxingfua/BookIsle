@@ -282,4 +282,52 @@ final class AuditFixesRegressionTests: XCTestCase {
         vc.debugScrollVerticalBy(200)
         XCTAssertEqual(vc.debugRenderedText, "")
     }
+
+    func testTXTRenderSanitizerGuardrailsKeepMapInvariant() async {
+        let text = String(repeating: "广告", count: 12)
+        let rule = TXTRenderRule(name: "护栏测试", pattern: "广告", replacement: "内容", isEnabled: true)
+
+        let guarded = TXTRenderSanitizer.sanitize(
+            text: text, rules: [rule], conversion: .none, maxMatchesPerRule: 3
+        )
+        XCTAssertEqual(guarded.renderedText, text, "命中上限后应放弃该规则的半成品替换")
+        XCTAssertEqual(guarded.originalMap.count, guarded.renderedText.utf16.count + 1)
+        for index in 1..<guarded.originalMap.count {
+            XCTAssertLessThanOrEqual(guarded.originalMap[index - 1], guarded.originalMap[index])
+        }
+        XCTAssertEqual(guarded.originalMap.first, 0)
+        XCTAssertEqual(guarded.originalMap.last, text.utf16.count)
+
+        let cancelledTask = Task { () -> SanitizedTXT in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return TXTRenderSanitizer.sanitize(
+                text: text, rules: [rule], conversion: .none
+            )
+        }
+        let cancelled = await cancelledTask.value
+        XCTAssertEqual(cancelled.renderedText, text)
+        XCTAssertEqual(cancelled.originalMap.count, cancelled.renderedText.utf16.count + 1)
+        for index in 1..<cancelled.originalMap.count {
+            XCTAssertLessThanOrEqual(cancelled.originalMap[index - 1], cancelled.originalMap[index])
+        }
+    }
+
+    func testTXTChapterDetectorGuardrailLimitsMatchesSafely() {
+        let text = (1...10).map { index in
+            "第\(index)章 合成标题\(index)\n这是第\(index)章的合成正文内容。\n"
+        }.joined()
+        let result = TXTChapterDetector.detect(
+            in: text, config: .default, maxMatchesPerPattern: 2
+        )
+        let total = text.utf16.count
+        XCTAssertLessThanOrEqual(result.chapters.count, 3)
+        XCTAssertFalse(result.chapters.isEmpty)
+        XCTAssertLessThanOrEqual(result.matchedHeadingCount, 2)
+        for chapter in result.chapters {
+            XCTAssertGreaterThanOrEqual(chapter.startUTF16, 0)
+            XCTAssertGreaterThan(chapter.lengthUTF16, 0)
+            XCTAssertLessThanOrEqual(chapter.startUTF16 + chapter.lengthUTF16, total)
+        }
+        XCTAssertEqual(result.chapters.last.map { $0.startUTF16 + $0.lengthUTF16 }, total)
+    }
 }

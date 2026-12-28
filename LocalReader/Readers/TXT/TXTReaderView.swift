@@ -40,6 +40,8 @@ struct TXTReaderView: UIViewControllerRepresentable {
     let onProgress: (ReadingLocator, Double, String, String) -> Void
     let onSelection: (ReaderTextSelection) -> Void
     let onToggleChrome: () -> Void
+    var bookTitle: String = ""
+    var chromeVisible: Bool = false
 
     func makeUIViewController(context: Context) -> TXTReaderViewController {
         let controller = TXTReaderViewController(
@@ -56,7 +58,9 @@ struct TXTReaderView: UIViewControllerRepresentable {
             fontManager: fontManager,
             blockIndex: blockIndex,
             customTheme: customTheme,
-            customThemeImage: customThemeImage
+            customThemeImage: customThemeImage,
+            bookTitle: bookTitle,
+            chromeVisible: chromeVisible
         )
         exitMotion.txtReader = controller
         return controller
@@ -65,6 +69,7 @@ struct TXTReaderView: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: TXTReaderViewController, context: Context) {
         controller.update(preferences: preferences, customTheme: customTheme, customThemeImage: customThemeImage)
         controller.updateRules(chapterConfig: chapterConfig, renderRules: renderRules)
+        controller.update(chromeVisible: chromeVisible)
         controller.updateCallbacks(
             onProgress: onProgress,
             onSelection: onSelection,
@@ -73,7 +78,9 @@ struct TXTReaderView: UIViewControllerRepresentable {
     }
 }
 
-final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGestureRecognizerDelegate, UIScrollViewDelegate {
+final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGestureRecognizerDelegate, UIScrollViewDelegate, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+    static let nativeCurlPanGestureName = "BookIsleNativeCurlPan"
+
     private struct Page {
         let chapterIndex: Int
         let chapterTitle: String
@@ -96,6 +103,8 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     private var preferences: ReaderPreferences
     private var customTheme: CustomReaderTheme?
     private var customThemeImage: UIImage?
+    private let bookTitle: String
+    private var chromeVisible: Bool
 
     private var activeBackgroundColor: UIColor {
         customTheme?.backgroundUIColor ?? preferences.theme.backgroundColor
@@ -144,6 +153,9 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         loadTask?.cancel()
         renderTask?.cancel()
         prefetch?.cancel()
+        chromeTimer?.invalidate()
+        chromeTimer = nil
+        NotificationCenter.default.removeObserver(self)
     }
     private let blockIndex: TXTBlockIndex?
     private var source = TXTSource(text: "")
@@ -179,11 +191,28 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     private let pageContainer = UIView()
     private let backgroundImageView = UIImageView()
     private let textView = UITextView(usingTextLayoutManager: false)
+    private let pageStatusChrome = TXTPageStatusChromeView()
+    private let offscreenPageTextView = UITextView(usingTextLayoutManager: false)
+    private let offscreenChromeView = TXTPageStatusChromeView()
     private let measureTextView = UITextView(usingTextLayoutManager: false)
     private let singlePageMeasureView = UITextView(usingTextLayoutManager: false)
     private let verticalTextView = UITextView(usingTextLayoutManager: false)
     private let messageLabel = UILabel()
     private let crossPageHintLabel = UILabel()
+    private var curlImageCache: [Int: UIImage] = [:]
+    private var curlPVC: UIPageViewController?
+    private var curlHarvestedGestures: [UIGestureRecognizer] = []
+    private weak var pageTapGesture: TXTPageTap?
+    private var isCurlTransitioning = false
+    private var isCurlProgrammatic = false
+    private var curlTransitionToken = 0
+    private var curlWatchdogToken = 0
+    private var curlPanStartPageIndex = 0
+    private var chromeTimer: Timer?
+    private var batteryMonitoringWasEnabled = false
+    private var isBatteryMonitoringActive = false
+    private var lastBatteryLevel: Float = -1
+    private var lastTimeText: String = TXTPageChromeSnapshot.formattedTime()
 
     init(
         fileURL: URL,
@@ -199,12 +228,16 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         fontManager: CustomFontManager? = nil,
         blockIndex: TXTBlockIndex? = nil,
         customTheme: CustomReaderTheme? = nil,
-        customThemeImage: UIImage? = nil
+        customThemeImage: UIImage? = nil,
+        bookTitle: String = "",
+        chromeVisible: Bool = false
     ) {
         self.fileURL = fileURL
         self.blockIndex = blockIndex
         self.customTheme = customTheme
         self.customThemeImage = customThemeImage
+        self.bookTitle = bookTitle
+        self.chromeVisible = chromeVisible
         self.importedChapters = chapters
         self.initialLocator = initialLocator
         self.preferences = preferences.clamped()
@@ -269,9 +302,12 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
 
         configureTextView(textView, scrollEnabled: false)
         pageContainer.addSubview(textView)
+        pageStatusChrome.isHidden = true
+        pageContainer.addSubview(pageStatusChrome)
         // 离屏测量视图与显示视图共享相同的 TextKit 1 与字体替换管线，避免分页行高失配。
         configureTextView(measureTextView, scrollEnabled: false)
         configureTextView(singlePageMeasureView, scrollEnabled: false)
+        configureTextView(offscreenPageTextView, scrollEnabled: false)
         configureTextView(verticalTextView, scrollEnabled: true)
         verticalTextView.isHidden = true
         verticalTextView.delegate = self
@@ -280,6 +316,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         tap.cancelsTouchesInView = false
         tap.delegate = self
         pageContainer.addGestureRecognizer(tap)
+        pageTapGesture = tap
 
         let swipeLeft = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeLeft))
         swipeLeft.direction = .left
@@ -312,6 +349,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             .sink { [weak self] value in
                 guard let self else { return }
                 self.pageCache.removeAll()
+                self.curlImageCache.removeAll()
                 self.highlights = value
                 if self.preferences.pageTurnMode == .verticalScroll {
                     let anchor = self.hasPositioned ? self.currentOriginalOffset() : nil
@@ -323,6 +361,12 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             .store(in: &cancellables)
 
         NotificationCenter.default.addObserver(self, selector: #selector(capturePosition),
+            name: UIApplication.willResignActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleDeviceBatteryLevelDidChange),
+            name: UIDevice.batteryLevelDidChangeNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAppDidBecomeActive(_:)),
+            name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleAppWillResignActive(_:)),
             name: UIApplication.willResignActiveNotification, object: nil)
         center.jumpHandler = { [weak self] locator in
             self?.jump(to: locator)
@@ -412,6 +456,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         capturePosition()
         cancelCoverTransitionIfNeeded()
         holdingExitLayout = true
+        updateNativeCurlGestureEnabled()
         #if DEBUG
         debugExitLayoutPasses = 0
         debugExitProgressReports = 0
@@ -434,11 +479,76 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         // Also handles genuine changes (e.g. rotation) which happened while
         // dragging. A normal rebound compares equal and does no TextKit work.
         viewIfLoaded?.setNeedsLayout()
+        updateNativeCurlGestureEnabled()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        beginChromeUpdates()
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        syncNativeCurlController()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        stopChromeUpdates()
         capturePosition()
+    }
+
+    private func beginChromeUpdates() {
+        guard isViewLoaded else { return }
+        if !isBatteryMonitoringActive {
+            batteryMonitoringWasEnabled = UIDevice.current.isBatteryMonitoringEnabled
+            isBatteryMonitoringActive = true
+            UIDevice.current.isBatteryMonitoringEnabled = true
+        }
+        chromeTimer?.invalidate()
+        let timer = Timer(timeInterval: 30, repeats: true) { [weak self] _ in
+            self?.refreshChromeStatus()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        chromeTimer = timer
+        refreshChromeStatus()
+    }
+
+    private func stopChromeUpdates() {
+        chromeTimer?.invalidate()
+        chromeTimer = nil
+        guard isBatteryMonitoringActive else { return }
+        isBatteryMonitoringActive = false
+        if !batteryMonitoringWasEnabled {
+            UIDevice.current.isBatteryMonitoringEnabled = false
+        }
+    }
+
+    private func refreshChromeStatus() {
+        guard isViewLoaded else { return }
+        let level = UIDevice.current.batteryLevel
+        let newTime = TXTPageChromeSnapshot.formattedTime()
+        let oldPercent = TXTPageChromeSnapshot.batteryPercent(for: lastBatteryLevel)
+        let newPercent = TXTPageChromeSnapshot.batteryPercent(for: level)
+        let changed = newTime != lastTimeText || newPercent != oldPercent
+        lastBatteryLevel = level
+        lastTimeText = newTime
+        guard changed else { return }
+        curlImageCache.removeAll()
+        updateCurrentPageStatusChrome()
+    }
+
+    @objc private func handleDeviceBatteryLevelDidChange() {
+        guard isBatteryMonitoringActive else { return }
+        refreshChromeStatus()
+    }
+
+    @objc private func handleAppDidBecomeActive(_ notification: Notification) {
+        beginChromeUpdates()
+    }
+
+    @objc private func handleAppWillResignActive(_ notification: Notification) {
+        stopChromeUpdates()
     }
 
     @objc private func capturePosition() {
@@ -464,9 +574,12 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             let anchor = hasPositioned ? currentOriginalOffset() : nil
             reloadCurrentLayout(anchorOriginal: anchor, resetSelection: false)
         }
+        updateCurrentPageStatusChrome()
+        syncNativeCurlController()
     }
 
     private func applyCustomBackgroundImage() {
+        curlImageCache.removeAll()
         if let theme = customTheme, let image = customThemeImage {
             backgroundImageView.image = image
             backgroundImageView.alpha = CGFloat(min(max(theme.backgroundImageOpacity, 0.1), 1.0))
@@ -488,18 +601,33 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         customTheme = newCustomTheme
         customThemeImage = newImage
         cancelCoverTransitionIfNeeded()
+        curlImageCache.removeAll()
         view.backgroundColor = activeBackgroundColor
         pageContainer.backgroundColor = activeBackgroundColor
         pageContainer.isOpaque = true
         applyCustomBackgroundImage()
         messageLabel.textColor = activeSecondaryTextColor
-        guard source.length > 0 else { return }
+        guard source.length > 0 else {
+            updateCurrentPageStatusChrome()
+            syncNativeCurlController()
+            return
+        }
         _ = updateContentRect()
         if rerender {
             rebuildDocument(anchorOriginal: anchor, resetSelection: false)
         } else {
             reloadCurrentLayout(anchorOriginal: anchor, resetSelection: false)
         }
+        updateCurrentPageStatusChrome()
+    }
+
+    func update(chromeVisible newValue: Bool) {
+        guard newValue != chromeVisible else { return }
+        chromeVisible = newValue
+        curlImageCache.removeAll()
+        guard isViewLoaded else { return }
+        updateCurrentPageStatusChrome()
+        updateNativeCurlGestureEnabled()
     }
 
     func updateRules(chapterConfig newChapterConfig: TXTChapterRuleConfig, renderRules newRenderRules: [TXTRenderRule]) {
@@ -869,10 +997,87 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let newRect = CGRect(x: horizontal, y: top, width: floor(width), height: floor(height))
         let changed = newRect != contentRect
         contentRect = newRect
-        if changed { pageContainer.frame = newRect }
-        textView.frame = pageContainer.bounds
-        textView.textContainer.size = CGSize(width: pageContainer.bounds.width, height: CGFloat.greatestFiniteMagnitude)
+        // 不能通过 frame 判断容器尺寸：pageContainer 在拖动或翻页动画中带有 transform，
+        // 此时 frame 是变换后的外接矩形，直接赋值为 view.bounds 会改写 center 并破坏跟手位置。
+        let sizeChanged = pageContainer.bounds.size != view.bounds.size
+        if sizeChanged {
+            // 横竖屏旋转等尺寸变化发生时，先结束正在进行的跟手/过渡动画，避免旧 transform 错位。
+            if isInteractiveDragging || activePageAnimator != nil {
+                cancelCoverTransitionIfNeeded()
+            }
+            if !isInteractiveDragging, activePageAnimator == nil, pageContainer.transform == .identity {
+                pageContainer.bounds = CGRect(origin: .zero, size: view.bounds.size)
+                pageContainer.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            }
+        } else if !isInteractiveDragging, activePageAnimator == nil, pageContainer.transform == .identity {
+            // 尺寸未变时仅在安全状态下校正中心，绝不触碰正在拖动或动画中的容器。
+            let targetCenter = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
+            if pageContainer.center != targetCenter {
+                pageContainer.center = targetCenter
+            }
+        }
+        // 拖动/翻页动画期间保持子视图与 pageContainer 的相对布局，避免打断 transform。
+        let layoutIsSafe = !isInteractiveDragging
+            && activePageAnimator == nil
+            && pageContainer.transform == .identity
+            && pageContainer.bounds.size == view.bounds.size
+        if layoutIsSafe {
+            backgroundImageView.frame = pageContainer.bounds
+            pageStatusChrome.frame = pageContainer.bounds
+            textView.frame = contentRect
+            textView.textContainer.size = CGSize(width: contentRect.width, height: CGFloat.greatestFiniteMagnitude)
+        }
+        let containerChanged = sizeChanged
+        if changed || containerChanged {
+            curlImageCache.removeAll()
+            updateCurrentPageStatusChrome()
+        }
         return changed
+    }
+
+    func chromeInfo(forPageIndex index: Int) -> TXTPageChromeSnapshot {
+        let originalLength = max(source.length, 1)
+        let page = pages.indices.contains(index) ? pages[index] : nil
+        let chapterTitle = page?.chapterTitle ?? ""
+        let title = chapterTitle.isEmpty ? (bookTitle.isEmpty ? "正文" : bookTitle) : chapterTitle
+        let progression: Double
+        if let page {
+            if index == pages.count - 1 && NSMaxRange(windowRange) == originalLength {
+                progression = 1.0
+            } else {
+                progression = Double(page.originalRange.location) / Double(originalLength)
+            }
+        } else {
+            progression = 0
+        }
+        let clamped = min(max(progression, 0), 1)
+        let progressionText = "\(Int((clamped * 100).rounded()))%"
+        let batteryPercent = TXTPageChromeSnapshot.batteryPercent(for: lastBatteryLevel)
+        let batterySymbolName = lastBatteryLevel >= 0
+            ? TXTPageChromeSnapshot.batterySymbolName(for: lastBatteryLevel)
+            : nil
+        return TXTPageChromeSnapshot(
+            title: title,
+            progressionText: progressionText,
+            timeText: lastTimeText,
+            batteryPercent: batteryPercent,
+            batterySymbolName: batterySymbolName,
+            showHeader: chromeVisible ? false : preferences.showReaderHeader,
+            showFooter: chromeVisible ? false : preferences.showReaderFooter,
+            horizontalPadding: CGFloat(preferences.horizontalPadding),
+            safeAreaInsets: isViewLoaded ? view.safeAreaInsets : .zero,
+            secondaryColor: activeSecondaryTextColor
+        )
+    }
+
+    func updateCurrentPageStatusChrome() {
+        guard isViewLoaded else { return }
+        guard preferences.pageTurnMode != .verticalScroll, pages.indices.contains(currentPageIndex) else {
+            pageStatusChrome.isHidden = true
+            return
+        }
+        pageStatusChrome.apply(chromeInfo(forPageIndex: currentPageIndex), bounds: pageContainer.bounds)
+        pageStatusChrome.isHidden = false
     }
 
     private func currentOriginalOffset() -> Int? {
@@ -895,6 +1100,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
 
     private func reloadCurrentLayout(anchorOriginal: Int?, resetSelection: Bool) {
         guard let sanitized else { return }
+        curlImageCache.removeAll()
         #if DEBUG
         if holdingExitLayout { debugExitLayoutPasses += 1 }
         #endif
@@ -902,6 +1108,8 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             pages = []
             buildVerticalText(anchorOriginal: anchorOriginal, resetSelection: resetSelection)
             hasPositioned = true
+            updateCurrentPageStatusChrome()
+            syncNativeCurlForCurrentPage()
         } else {
             guard contentRect.width > 20, contentRect.height > 20 else { return }
             pageCache.removeAll(keepingCapacity: true)
@@ -914,6 +1122,8 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
                 } else {
                     messageLabel.text = "当前页面尺寸过小，无法排版。"
                 }
+                updateCurrentPageStatusChrome()
+                syncNativeCurlForCurrentPage()
                 return
             }
             messageLabel.isHidden = true
@@ -931,6 +1141,8 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
                 resetSelection: resetSelection,
                 transition: windowTransition
             ) {
+                syncNativeCurlForCurrentPage()
+                updateCurrentPageStatusChrome()
                 return
             }
             let transition = windowTransition
@@ -944,6 +1156,8 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
                 renderCurrentPage(resetSelection: resetSelection)
                 reportCurrentPage()
             }
+            syncNativeCurlForCurrentPage()
+            updateCurrentPageStatusChrome()
         }
     }
 
@@ -1300,7 +1514,10 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     }
 
     private func renderCurrentPage(resetSelection: Bool) {
-        guard isViewLoaded, pages.indices.contains(currentPageIndex), let sanitized else { return }
+        guard isViewLoaded, pages.indices.contains(currentPageIndex), let sanitized else {
+            updateCurrentPageStatusChrome()
+            return
+        }
         let page = pages[currentPageIndex]
         let attributed = pageCache[currentPageIndex] ?? makeAttributedString(
             renderedRange: page.renderedRange,
@@ -1314,6 +1531,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         if resetSelection {
             textView.selectedRange = NSRange(location: 0, length: 0)
         }
+        updateCurrentPageStatusChrome()
     }
 
     private func reportCurrentPage() {
@@ -1748,6 +1966,13 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
 
     private func cancelCoverTransitionIfNeeded() {
         coverAnimationToken += 1
+        if isCurlProgrammatic || isCurlTransitioning {
+            curlTransitionToken += 1
+            curlWatchdogToken += 1
+            curlPVC?.view.isHidden = true
+            isCurlProgrammatic = false
+            isCurlTransitioning = false
+        }
         let restoreOrigin = isInteractiveDragging ? dragOriginPageIndex : nil
         isInteractiveDragging = false
         dragOriginPageIndex = nil
@@ -1763,6 +1988,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         } else {
             flushPendingPageReportIfNeeded()
         }
+        updateNativeCurlGestureEnabled()
     }
 
     private func applyCoverShadow(to layer: CALayer, bounds: CGRect, opacity: Float? = nil) {
@@ -1815,6 +2041,62 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             textView.layer.render(in: ctx.cgContext)
             ctx.cgContext.restoreGState()
         }
+    }
+
+    /// 渲染包含背景、正文与内嵌页眉页脚的整页图像，供原生 UIPageViewController 卷页使用。
+    private func renderFullPageImage(at index: Int) -> UIImage? {
+        if let cached = curlImageCache[index] { return cached }
+        guard pages.indices.contains(index), let sanitized else { return nil }
+        let bounds = pageContainer.bounds
+        guard bounds.width > 1, bounds.height > 1 else { return nil }
+        let page = pages[index]
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = true
+        format.scale = min(view.window?.screen.scale ?? UIScreen.main.scale, 2.5)
+        let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { ctx in
+            let context = ctx.cgContext
+            activeBackgroundColor.setFill()
+            UIRectFill(bounds)
+            if !backgroundImageView.isHidden, let bg = backgroundImageView.image {
+                let bgSize = bg.size
+                if bgSize.width > 0 && bgSize.height > 0 {
+                    let ratio = max(bounds.width / bgSize.width, bounds.height / bgSize.height)
+                    let drawWidth = bgSize.width * ratio
+                    let drawHeight = bgSize.height * ratio
+                    let drawRect = CGRect(
+                        x: (bounds.width - drawWidth) * 0.5,
+                        y: (bounds.height - drawHeight) * 0.5,
+                        width: drawWidth,
+                        height: drawHeight
+                    )
+                    context.saveGState()
+                    context.setAlpha(backgroundImageView.alpha)
+                    bg.draw(in: drawRect)
+                    context.restoreGState()
+                }
+            }
+            offscreenPageTextView.bounds = CGRect(origin: .zero, size: contentRect.size)
+            offscreenPageTextView.textContainer.size = CGSize(
+                width: contentRect.width,
+                height: CGFloat.greatestFiniteMagnitude
+            )
+            offscreenPageTextView.attributedText = pageCache[index] ?? makeAttributedString(
+                renderedRange: page.renderedRange,
+                applyHighlights: true,
+                sanitized: sanitized
+            )
+            offscreenPageTextView.layoutIfNeeded()
+            context.saveGState()
+            context.translateBy(x: contentRect.origin.x, y: contentRect.origin.y)
+            offscreenPageTextView.layer.render(in: context)
+            context.restoreGState()
+            offscreenChromeView.bounds = bounds
+            offscreenChromeView.apply(chromeInfo(forPageIndex: index), bounds: bounds)
+            offscreenChromeView.layer.render(in: context)
+        }
+        curlImageCache[index] = image
+        curlImageCache = curlImageCache.filter { abs($0.key - currentPageIndex) <= 2 }
+        return image
     }
 
     private func pageSnapshot() -> UIView? {
@@ -1883,27 +2165,350 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         }
     }
 
-    private func animatePageCurlTransition(to target: Int, delta: Int) {
-        cancelCoverTransitionIfNeeded()
-        textView.selectedRange = NSRange(location: 0, length: 0)
-        pageContainer.backgroundColor = activeBackgroundColor
-        pageContainer.isOpaque = true
+    private func makeCurlLeafVC(index: Int, isBack: Bool) -> TXTNativeCurlLeafViewController {
+        let isDark = customTheme?.isDarkBackground ?? (preferences.theme == .dark)
+        return TXTNativeCurlLeafViewController(
+            pageIndex: index,
+            isBack: isBack,
+            image: renderFullPageImage(at: index),
+            backgroundColor: activeBackgroundColor,
+            isDark: isDark
+        )
+    }
 
-        guard let curlView = makeCurlTransitionView(for: target, delta: delta) else {
+    private func syncNativeCurlForCurrentPage() {
+        syncNativeCurlController()
+        if !isCurlTransitioning && !isCurlProgrammatic {
+            syncCurlCurrentLeafIfNeeded(animated: false)
+        }
+    }
+
+    private func syncNativeCurlController() {
+        guard isViewLoaded else { return }
+        guard preferences.pageTurnMode == .pageCurl,
+              view.window != nil,
+              !pages.isEmpty,
+              pageContainer.bounds.width > 1 else {
+            if preferences.pageTurnMode != .pageCurl {
+                teardownNativeCurlController()
+            }
+            return
+        }
+        if curlPVC == nil {
+            let pvc = UIPageViewController(
+                transitionStyle: .pageCurl,
+                navigationOrientation: .horizontal,
+                options: [.spineLocation: UIPageViewController.SpineLocation.min.rawValue]
+            )
+            pvc.isDoubleSided = true
+            pvc.view.backgroundColor = .clear
+            pvc.dataSource = self
+            pvc.delegate = self
+            addChild(pvc)
+            pvc.view.frame = view.bounds
+            pvc.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            pvc.view.isHidden = true
+            view.insertSubview(pvc.view, aboveSubview: pageContainer)
+            pvc.didMove(toParent: self)
+            curlPVC = pvc
+            syncCurlCurrentLeafIfNeeded(animated: false)
+            harvestCurlGestures()
+        }
+        updateNativeCurlGestureEnabled()
+    }
+
+    private func syncCurlCurrentLeafIfNeeded(animated: Bool) {
+        guard let pvc = curlPVC,
+              pages.indices.contains(currentPageIndex),
+              !isCurlTransitioning,
+              !isCurlProgrammatic else { return }
+        if let current = pvc.viewControllers?.first as? TXTNativeCurlLeafViewController {
+            if current.pageIndex == currentPageIndex, !current.isBack {
+                current.updateImage(renderFullPageImage(at: currentPageIndex))
+                return
+            }
+            pvc.setViewControllers(
+                [makeCurlLeafVC(index: currentPageIndex, isBack: false)],
+                direction: .forward,
+                animated: animated
+            )
+        } else {
+            pvc.setViewControllers(
+                [makeCurlLeafVC(index: currentPageIndex, isBack: false)],
+                direction: .forward,
+                animated: animated
+            )
+        }
+    }
+
+    private func harvestCurlGestures() {
+        guard let pvc = curlPVC else { return }
+        for gesture in pvc.gestureRecognizers {
+            if gesture is UITapGestureRecognizer {
+                gesture.isEnabled = false
+                continue
+            }
+            gesture.name = Self.nativeCurlPanGestureName
+            if gesture.view !== pageContainer {
+                pageContainer.addGestureRecognizer(gesture)
+            }
+            if !curlHarvestedGestures.contains(where: { $0 === gesture }) {
+                gesture.addTarget(self, action: #selector(handleNativeCurlPanObserved(_:)))
+                curlHarvestedGestures.append(gesture)
+            }
+            pageTapGesture?.require(toFail: gesture)
+        }
+    }
+
+    private func teardownNativeCurlController() {
+        curlTransitionToken += 1
+        curlWatchdogToken += 1
+        isCurlTransitioning = false
+        isCurlProgrammatic = false
+        for gesture in curlHarvestedGestures {
+            gesture.view?.removeGestureRecognizer(gesture)
+        }
+        curlHarvestedGestures.removeAll()
+        if let pvc = curlPVC {
+            pvc.willMove(toParent: nil)
+            pvc.view.removeFromSuperview()
+            pvc.removeFromParent()
+            curlPVC = nil
+        }
+    }
+
+    private func updateNativeCurlGestureEnabled() {
+        let enabled = preferences.pageTurnMode == .pageCurl
+            && !hasTextSelection
+            && !holdingExitLayout
+            && !chromeVisible
+            && !pages.isEmpty
+            && !isCurlProgrammatic
+            && curlPVC != nil
+        for gesture in curlHarvestedGestures {
+            gesture.isEnabled = enabled
+        }
+    }
+
+    @objc private func handleNativeCurlPanObserved(_ gesture: UIGestureRecognizer) {
+        guard let pan = gesture as? UIPanGestureRecognizer else { return }
+        switch pan.state {
+        case .began:
+            curlPanStartPageIndex = currentPageIndex
+            if !isCurlTransitioning, !isCurlProgrammatic,
+               let leaf = curlPVC?.viewControllers?.first as? TXTNativeCurlLeafViewController {
+                leaf.updateImage(renderFullPageImage(at: leaf.pageIndex))
+            }
+        case .ended, .cancelled, .failed:
+            let translationX = pan.translation(in: pageContainer).x
+            let velocityX = pan.velocity(in: pageContainer).x
+            if !isCurlTransitioning, !isCurlProgrammatic {
+                if abs(translationX) >= 56 || abs(velocityX) >= 320 {
+                    let dragLeft = translationX <= -56 || velocityX <= -320
+                    let dragRight = translationX >= 56 || velocityX >= 320
+                    if dragLeft, !dragRight, !pages.isEmpty, currentPageIndex >= pages.count - 1 {
+                        if windowed && NSMaxRange(windowRange) < source.length {
+                            turnPage(by: 1)
+                        } else {
+                            center.onReachBookEnd?()
+                        }
+                    } else if dragRight, !dragLeft, currentPageIndex <= 0 {
+                        if windowed && windowRange.location > 0 {
+                            turnPage(by: -1)
+                        }
+                    }
+                }
+            }
+            if isCurlTransitioning, !isCurlProgrammatic {
+                curlWatchdogToken += 1
+                let token = curlWatchdogToken
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
+                    guard let self,
+                          self.curlWatchdogToken == token,
+                          self.isCurlTransitioning,
+                          !self.isCurlProgrammatic else { return }
+                    self.isCurlTransitioning = false
+                    self.curlPVC?.view.isHidden = true
+                    if self.pages.indices.contains(self.currentPageIndex) {
+                        self.curlPVC?.setViewControllers(
+                            [self.makeCurlLeafVC(index: self.currentPageIndex, isBack: false)],
+                            direction: .forward,
+                            animated: false
+                        )
+                    }
+                    self.updateNativeCurlGestureEnabled()
+                }
+            }
+        default:
+            break
+        }
+    }
+
+    private func animatePageCurlTransition(to target: Int, delta: Int) {
+        clearTransitionViews()
+        textView.selectedRange = NSRange(location: 0, length: 0)
+
+        if UIAccessibility.isReduceMotionEnabled || view.window == nil {
             currentPageIndex = target
             renderCurrentPage(resetSelection: true)
             reportCurrentPage()
             return
         }
-        curlView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        pageContainer.addSubview(curlView)
-        activeCurlView = curlView
-        coverAnimationToken += 1
-        let token = coverAnimationToken
-        curlView.animate(to: 1, duration: 0.24) { [weak self] in
-            guard let self, self.coverAnimationToken == token else { return }
-            self.clearTransitionViews()
+
+        syncNativeCurlController()
+        guard let pvc = curlPVC else {
+            currentPageIndex = target
+            renderCurrentPage(resetSelection: true)
+            reportCurrentPage()
+            return
+        }
+
+        let origin = currentPageIndex
+        currentPageIndex = target
+        renderCurrentPage(resetSelection: true)
+        hasPendingPageReport = true
+
+        if isCurlProgrammatic || isCurlTransitioning {
+            curlTransitionToken += 1
+            curlWatchdogToken += 1
+            isCurlProgrammatic = false
+            isCurlTransitioning = false
+            pvc.view.isHidden = true
+            pvc.setViewControllers(
+                [makeCurlLeafVC(index: target, isBack: false)],
+                direction: .forward,
+                animated: false
+            )
+            flushPendingPageReportIfNeeded()
+            updateNativeCurlGestureEnabled()
+            return
+        }
+
+        if let current = pvc.viewControllers?.first as? TXTNativeCurlLeafViewController {
+            if current.pageIndex == origin, !current.isBack {
+                current.updateImage(renderFullPageImage(at: origin))
+            } else {
+                pvc.setViewControllers(
+                    [makeCurlLeafVC(index: origin, isBack: false)],
+                    direction: .forward,
+                    animated: false
+                )
+            }
+        } else {
+            pvc.setViewControllers(
+                [makeCurlLeafVC(index: origin, isBack: false)],
+                direction: .forward,
+                animated: false
+            )
+        }
+
+        curlTransitionToken += 1
+        let token = curlTransitionToken
+        isCurlProgrammatic = true
+        isCurlTransitioning = true
+        updateNativeCurlGestureEnabled()
+
+        pvc.view.frame = view.bounds
+        pvc.view.isHidden = false
+        // spineLocation == .min 且 isDoubleSided == true 时，UIKit 要求 animated: true 传入 2 个 VC：
+        // 前进为 [目标正面, 翻走页背面]，后退为 [目标正面, 目标背面]。
+        let transitionControllers: [UIViewController]
+        if pvc.isDoubleSided {
+            let backIndex = delta > 0 ? origin : target
+            transitionControllers = [
+                makeCurlLeafVC(index: target, isBack: false),
+                makeCurlLeafVC(index: backIndex, isBack: true),
+            ]
+        } else {
+            transitionControllers = [makeCurlLeafVC(index: target, isBack: false)]
+        }
+        pvc.setViewControllers(
+            transitionControllers,
+            direction: delta > 0 ? .forward : .reverse,
+            animated: true
+        ) { [weak self] _ in
+            guard let self, self.curlTransitionToken == token else { return }
+            self.isCurlProgrammatic = false
+            self.isCurlTransitioning = false
+            self.curlPVC?.view.isHidden = true
             self.flushPendingPageReportIfNeeded()
+            self.updateNativeCurlGestureEnabled()
+        }
+    }
+
+    // MARK: - Native page curl data source & delegate
+
+    @objc func pageViewController(
+        _ pageViewController: UIPageViewController,
+        viewControllerAfter viewController: UIViewController
+    ) -> UIViewController? {
+        guard let leaf = viewController as? TXTNativeCurlLeafViewController else { return nil }
+        if !leaf.isBack {
+            guard leaf.pageIndex + 1 < pages.count else { return nil }
+            return makeCurlLeafVC(index: leaf.pageIndex, isBack: true)
+        }
+        guard leaf.pageIndex + 1 < pages.count else { return nil }
+        return makeCurlLeafVC(index: leaf.pageIndex + 1, isBack: false)
+    }
+
+    @objc func pageViewController(
+        _ pageViewController: UIPageViewController,
+        viewControllerBefore viewController: UIViewController
+    ) -> UIViewController? {
+        guard let leaf = viewController as? TXTNativeCurlLeafViewController else { return nil }
+        if !leaf.isBack {
+            guard leaf.pageIndex - 1 >= 0 else { return nil }
+            return makeCurlLeafVC(index: leaf.pageIndex - 1, isBack: true)
+        }
+        guard pages.indices.contains(leaf.pageIndex) else { return nil }
+        return makeCurlLeafVC(index: leaf.pageIndex, isBack: false)
+    }
+
+    @objc func pageViewController(
+        _ pageViewController: UIPageViewController,
+        willTransitionTo pendingViewControllers: [UIViewController]
+    ) {
+        guard !isCurlProgrammatic else { return }
+        let currentLeaves = (pageViewController.viewControllers ?? [])
+            .compactMap { $0 as? TXTNativeCurlLeafViewController }
+        let pendingLeaves = pendingViewControllers
+            .compactMap { $0 as? TXTNativeCurlLeafViewController }
+        for leaf in currentLeaves + pendingLeaves {
+            leaf.updateImage(renderFullPageImage(at: leaf.pageIndex))
+        }
+        pageViewController.view.frame = view.bounds
+        isCurlTransitioning = true
+        pageViewController.view.isHidden = false
+    }
+
+    @objc func pageViewController(
+        _ pageViewController: UIPageViewController,
+        didFinishAnimating finished: Bool,
+        previousViewControllers: [UIViewController],
+        transitionCompleted completed: Bool
+    ) {
+        isCurlTransitioning = false
+        curlWatchdogToken += 1
+        if isCurlProgrammatic { return }
+        if completed {
+            let landed = (pageViewController.viewControllers ?? [])
+                .first(where: { ($0 as? TXTNativeCurlLeafViewController)?.isBack == false }) as? TXTNativeCurlLeafViewController
+            if let landed, pages.indices.contains(landed.pageIndex) {
+                let index = landed.pageIndex
+                if !extendTailWindowIfNeeded(
+                    at: index,
+                    anchor: pages[index].originalRange.location,
+                    resetSelection: true,
+                    transition: nil
+                ) {
+                    currentPageIndex = index
+                    renderCurrentPage(resetSelection: true)
+                    reportCurrentPage()
+                }
+            }
+            pageViewController.view.isHidden = true
+        } else {
+            pageViewController.view.isHidden = true
         }
     }
 
@@ -1927,8 +2532,9 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let dimMax = coverDimMaxAlpha
         snapshot.backgroundColor = activeBackgroundColor
         snapshot.isOpaque = true
-        snapshot.frame = pageContainer.frame
-        let dim = makeOpaqueDimView(frame: pageContainer.frame)
+        // 过渡期间 pageContainer 可能带 transform，快照与遮罩统一以屏幕边界定位。
+        snapshot.frame = view.bounds
+        let dim = makeOpaqueDimView(frame: view.bounds)
         activeCoverSnapshot = snapshot
         activeCoverDimView = dim
         let token = coverAnimationToken
@@ -1988,7 +2594,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
         let width = pageContainer.bounds.width
         snapshot.backgroundColor = activeBackgroundColor
         snapshot.isOpaque = true
-        snapshot.frame = pageContainer.frame
+        snapshot.frame = view.bounds
         activeCoverSnapshot = snapshot
         let token = coverAnimationToken
 
@@ -2053,11 +2659,18 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     }
 
     @objc private func handleInteractivePan(_ recognizer: UIPanGestureRecognizer) {
-        let translation = recognizer.translation(in: pageContainer)
-        let velocity = recognizer.velocity(in: pageContainer)
+        handleInteractivePan(
+            state: recognizer.state,
+            translation: recognizer.translation(in: pageContainer),
+            velocity: recognizer.velocity(in: pageContainer)
+        )
+    }
+
+    /// 将手势状态与位移/速度解耦，便于单元测试直接驱动同一条交互翻页路径。
+    private func handleInteractivePan(state: UIGestureRecognizer.State, translation: CGPoint, velocity: CGPoint) {
         let width = max(pageContainer.bounds.width, 1)
 
-        switch recognizer.state {
+        switch state {
         case .began:
             cancelCoverTransitionIfNeeded()
             let delta = velocity.x < 0 ? 1 : (velocity.x > 0 ? -1 : (translation.x < 0 ? 1 : -1))
@@ -2103,7 +2716,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             guard let snapshot = pageSnapshot() else { return }
             snapshot.backgroundColor = activeBackgroundColor
             snapshot.isOpaque = true
-            snapshot.frame = pageContainer.frame
+            snapshot.frame = view.bounds
 
             isInteractiveDragging = true
             dragOriginPageIndex = currentPageIndex
@@ -2113,7 +2726,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             activeCoverSnapshot = snapshot
 
             if preferences.pageTurnMode == .coverSmooth {
-                let dim = makeOpaqueDimView(frame: pageContainer.frame)
+                let dim = makeOpaqueDimView(frame: view.bounds)
                 activeCoverDimView = dim
                 if delta > 0 {
                     view.insertSubview(snapshot, belowSubview: pageContainer)
@@ -2157,7 +2770,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
                 dragReachEnd = false
                 let sameDirectionTx = -CGFloat(delta) * translation.x
                 let sameDirectionVel = -CGFloat(delta) * velocity.x
-                if recognizer.state == .ended && (sameDirectionTx >= 56 || sameDirectionVel >= 320) {
+                if state == .ended && (sameDirectionTx >= 56 || sameDirectionVel >= 320) {
                     center.onReachBookEnd?()
                 }
                 return
@@ -2168,7 +2781,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
                 dragCrossWindow = false
                 let sameDirectionTx = -CGFloat(delta) * translation.x
                 let sameDirectionVel = -CGFloat(delta) * velocity.x
-                if recognizer.state == .ended && (sameDirectionTx >= 60 || sameDirectionVel >= 320) {
+                if state == .ended && (sameDirectionTx >= 60 || sameDirectionVel >= 320) {
                     turnPage(by: delta)
                 }
                 return
@@ -2179,7 +2792,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             }
             let progress = min(1, max(0, (-CGFloat(delta) * translation.x) / width))
             let sameDirectionVel = -CGFloat(delta) * velocity.x
-            let commit = recognizer.state == .ended && (progress >= 0.22 || sameDirectionVel >= 320)
+            let commit = state == .ended && (progress >= 0.22 || sameDirectionVel >= 320)
             let token = coverAnimationToken
             let duration = commit ? max(0.06, min(0.20, 0.20 * (1 - progress))) : max(0.06, min(0.18, 0.18 * progress))
 
@@ -2231,6 +2844,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
 
     func textViewDidChangeSelection(_ view: UITextView) {
         if view.selectedRange.length > 0 { selectionDuringTouch = true }
+        updateNativeCurlGestureEnabled()
     }
 
     @objc private func handleTap(_ recognizer: UITapGestureRecognizer) {
@@ -2283,7 +2897,7 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
             guard CACurrentMediaTime() - touchBeganAt < 0.3 else { return false }
         }
         if gestureRecognizer === interactivePan, let pan = interactivePan {
-            guard (preferences.pageTurnMode == .coverSmooth || preferences.pageTurnMode == .slide || preferences.pageTurnMode == .pageCurl),
+            guard (preferences.pageTurnMode == .coverSmooth || preferences.pageTurnMode == .slide),
                   !holdingExitLayout,
                   textView.selectedRange.length == 0 else { return false }
             let location = pan.location(in: pageContainer)
@@ -2493,6 +3107,20 @@ final class TXTReaderViewController: UIViewController, UITextViewDelegate, UIGes
     var debugVisibleOriginalOffset: Int? { currentOriginalOffset() }
     var debugCrossPageAnchor: NSRange? { crossPageAnchor }
     var debugPageContainerView: UIView { pageContainer }
+    var debugNativeCurlController: UIPageViewController? { curlPVC }
+    var debugPageStatusChromeView: UIView { pageStatusChrome }
+    var debugTextViewFrameInContainer: CGRect { textView.frame }
+    var debugHasActivePageAnimation: Bool { activePageAnimator != nil }
+    var debugIsInteractiveDragging: Bool { isInteractiveDragging }
+
+    /// 测试专用：以与真实手势相同的入口驱动交互翻页状态机。
+    func debugDriveInteractivePan(
+        state: UIGestureRecognizer.State,
+        translation: CGPoint,
+        velocity: CGPoint = .zero
+    ) {
+        handleInteractivePan(state: state, translation: translation, velocity: velocity)
+    }
 
     func debugTurnPage(by delta: Int) {
         turnPage(by: delta)

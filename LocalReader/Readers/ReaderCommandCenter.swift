@@ -48,6 +48,13 @@ final class ReaderCommandCenter: ObservableObject {
     @Published var highlights: [Highlight] = []
     @Published var bookmarks: [Bookmark] = []
     @Published var epubIsFixedLayout: Bool?
+    @Published var epubReturnLocation: ReadingLocator?
+    var returnFromEPUBJump: (() -> Void)?
+    @Published var epubSectionPage: String?
+    @Published var epubShowsArtwork = false
+    @Published var epubArtworkFill = UserDefaults.standard.object(forKey: "reader.epubArtworkFill") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(epubArtworkFill, forKey: "reader.epubArtworkFill") }
+    }
     @Published var epubTypography: EPUBTypography? = EPUBTypography.load()
     @Published var currentTXTChapterIndex: Int?
     @Published var currentTXTChapterRangeUTF16: Range<Int>?
@@ -168,6 +175,7 @@ enum ReaderChapterScrubber {
         switch entry.locator {
         case let .txt(loc): return loc.progression
         case let .epub(data):
+            if let progress = entry.epubProgression { return progress }
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let locs = obj["locations"] as? [String: Any],
                let total = locs["totalProgression"] as? Double {
@@ -183,7 +191,8 @@ enum ReaderChapterScrubber {
         let clamped = min(max(progression, 0), 1)
         var best = 0
         for (idx, entry) in toc.enumerated() {
-            if Self.progression(of: entry, index: idx, count: toc.count) <= clamped + 0.002 {
+            let tolerance = entry.epubProgression == nil ? 0.002 : 0.0000001
+            if Self.progression(of: entry, index: idx, count: toc.count) <= clamped + tolerance {
                 best = idx
             } else {
                 break

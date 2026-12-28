@@ -28,6 +28,7 @@
 		407903A716B097C50CB9FCDD /* TXTRuleModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 449A6D4E27C45589FDD138E9 /* TXTRuleModels.swift */; };
 		40797A2C156E826815B4146A /* NotesExportService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DCBE806F292C0AA44AEDE4C /* NotesExportService.swift */; };
 		463FE5865D0CF98ABF493DBF /* BookBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BEA0F81577C4D3FB9F80E9D /* BookBundle.swift */; };
+		473C6ABDA107562D6C584143 /* TXTNativePageCurl.swift in Sources */ = {isa = PBXBuildFile; fileRef = 160961B5A03E15E997D6A424 /* TXTNativePageCurl.swift */; };
 		479012DD7B702D383BB55739 /* TXTAppendReviewTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 917190F511D0C3E467B98193 /* TXTAppendReviewTests.swift */; };
 		49E594D755F841F255BD8EF0 /* EPUBProseStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC6202F624929179EC72A179 /* EPUBProseStyle.swift */; };
 		4A6A42AE23083A7E689ED187 /* ChineseConversionTables.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3F29290415761971B1C40B2 /* ChineseConversionTables.swift */; };
@@ -144,6 +145,7 @@
 		0DBFE587D39865D8E919201A /* ChineseVariantConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChineseVariantConverter.swift; sourceTree = "<group>"; };
 		13D6387B9A5326A1254095E7 /* LocalReaderApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalReaderApp.swift; sourceTree = "<group>"; };
 		15BC2B14210E991B07E0CBB1 /* TXTAppendReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXTAppendReview.swift; sourceTree = "<group>"; };
+		160961B5A03E15E997D6A424 /* TXTNativePageCurl.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXTNativePageCurl.swift; sourceTree = "<group>"; };
 		16A94725B3B7949E582281D9 /* Reader240Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reader240Tests.swift; sourceTree = "<group>"; };
 		1857F71B5BA84E0BE29002C4 /* TXTRevisionChoice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXTRevisionChoice.swift; sourceTree = "<group>"; };
 		1A833C7A59964A839A6ED84E /* Reader230Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reader230Tests.swift; sourceTree = "<group>"; };
@@ -524,6 +526,7 @@
 			children = (
 				F3F29290415761971B1C40B2 /* ChineseConversionTables.swift */,
 				0DBFE587D39865D8E919201A /* ChineseVariantConverter.swift */,
+				160961B5A03E15E997D6A424 /* TXTNativePageCurl.swift */,
 				3AA0E0EB96E46D7778E5A1C2 /* TXTPageCurlTransitionView.swift */,
 				62219CD7EE59D32BCA288DDC /* TXTParser.swift */,
 				2298D37A51C82D2D74904724 /* TXTReaderView.swift */,
@@ -762,6 +765,7 @@
 				E42CC7FEED86B1BCD0C9DD66 /* TXTAppendDatabase.swift in Sources */,
 				83C0A95A0D7E9F0E490FC374 /* TXTAppendFiles.swift in Sources */,
 				8E435DDCEF5B1CA030ECD5E1 /* TXTAppendReview.swift in Sources */,
+				473C6ABDA107562D6C584143 /* TXTNativePageCurl.swift in Sources */,
 				C0881C7B5FA52B49998E212D /* TXTPageCurlTransitionView.swift in Sources */,
 				C72148CDB51BD79E7513930F /* TXTParser.swift in Sources */,
 				8A2CA25B55F90D04D2D26E6F /* TXTReaderView.swift in Sources */,
@@ -842,7 +846,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 41;
+				CURRENT_PROJECT_VERSION = 50;
 				DEVELOPMENT_TEAM = "";
 				ENABLE_TESTABILITY = YES;
 				GCC_PREPROCESSOR_DEFINITIONS = "DEBUG=1";
@@ -886,7 +890,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
 				CODE_SIGN_STYLE = Manual;
-				CURRENT_PROJECT_VERSION = 41;
+				CURRENT_PROJECT_VERSION = 50;
 				DEVELOPMENT_TEAM = "";
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Config/Info.plist;

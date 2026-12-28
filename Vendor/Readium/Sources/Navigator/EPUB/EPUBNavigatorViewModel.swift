@@ -4,9 +4,58 @@
 //  available in the top-level LICENSE file of the project.
 //
 
+import CoreFoundation
 import Foundation
 import ReadiumShared
 import UIKit
+
+/// 发布方样式表预处理：兼容非 UTF-8 编码与多看私有属性。
+public enum EPUBPublisherCSS {
+    public static func normalize(_ data: Data) -> Data {
+        let decoded: (text: String, encoding: String.Encoding)?
+        if let text = String(data: data, encoding: .utf8) {
+            decoded = (text, .utf8)
+        } else if data.count >= 2, [UInt8](data.prefix(2)) == [0xFF, 0xFE] {
+            decoded = String(data: data, encoding: .utf16).map { ($0, .utf16) }
+        } else if data.count >= 2, [UInt8](data.prefix(2)) == [0xFE, 0xFF] {
+            decoded = String(data: data, encoding: .utf16).map { ($0, .utf16) }
+        } else {
+            let gbEncoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(
+                CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+            ))
+            decoded = String(data: data, encoding: gbEncoding).map { ($0, gbEncoding) }
+        }
+        guard let (text, encoding) = decoded,
+              text.localizedCaseInsensitiveContains("duokan-") else { return data }
+        var normalized = text.replacingOccurrences(
+            of: #"(?i)(^|[;{]\s*)duokan-(bleed|text-indent)(\s*:)"#,
+            with: "$1--lr-$2$3",
+            options: .regularExpression
+        )
+        if encoding != .utf8 {
+            normalized = normalizeCharset(normalized)
+        }
+        return Data(normalized.utf8)
+    }
+
+    /// 将非 UTF-8 样式表开头的 `@charset "..."` 声明替换为 `@charset "utf-8"`。
+    private static func normalizeCharset(_ css: String) -> String {
+        var index = css.startIndex
+        while index < css.endIndex,
+              css[index] == "\u{FEFF}" || css[index].isWhitespace {
+            index = css.index(after: index)
+        }
+        let rest = css[index...]
+        guard rest.lowercased().hasPrefix("@charset") else { return css }
+        let afterKeyword = rest.dropFirst("@charset".count)
+        guard let semicolon = afterKeyword.firstIndex(of: ";") else { return css }
+        let declaration = afterKeyword[..<semicolon].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard declaration.count >= 2,
+              declaration.hasPrefix("\""), declaration.hasSuffix("\"") else { return css }
+        let remainder = afterKeyword[afterKeyword.index(after: semicolon)...]
+        return String(css[..<index]) + "@charset \"utf-8\";" + String(remainder)
+    }
+}
 
 protocol EPUBNavigatorViewModelDelegate: AnyObject {
     func epubNavigatorViewModel(_ viewModel: EPUBNavigatorViewModel, runScript script: String, in scope: EPUBScriptScope)
@@ -173,6 +222,13 @@ enum EPUBScriptScope {
             return nil
         }
         let mediaType = await resolveMediaType(for: resource, at: href)
+        if mediaType.matches(.css), publication.metadata.epubLayout == .reflowable {
+            // WebKit drops unknown declarations before the CSSOM becomes available.
+            // Preserve the cascade, relative URLs, and non-UTF-8 byte pass-through.
+            resource = resource.map { data in
+                EPUBPublisherCSS.normalize(data)
+            }
+        }
         resource = injectReadiumCSS(in: resource, at: href)
         return (resource, mediaType)
     }
@@ -323,6 +379,12 @@ enum EPUBScriptScope {
 
             do {
                 var content = try css.inject(in: content)
+                if case let .string(font)? = link.properties["duokan-body-font"] {
+                    content = try HTMLInjection.meta(name: "lr-body-font", content: font).inject(in: content)
+                }
+                if case let .string(mode)? = link.properties["duokan-page"] {
+                    content = try HTMLInjection.meta(name: "lr-page", content: mode).inject(in: content)
+                }
                 for ff in config.fontFamilyDeclarations {
                     content = try ff.inject(
                         in: content,

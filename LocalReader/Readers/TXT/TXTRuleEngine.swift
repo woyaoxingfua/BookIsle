@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 struct TXTChapterDetectionResult {
@@ -8,7 +9,12 @@ struct TXTChapterDetectionResult {
 }
 
 enum TXTChapterDetector {
-    static func detect(in text: String, config: TXTChapterRuleConfig) -> TXTChapterDetectionResult {
+    static func detect(
+        in text: String,
+        config: TXTChapterRuleConfig,
+        maxMatchesPerPattern: Int = 50_000,
+        maxSecondsPerPattern: TimeInterval = 2.5
+    ) -> TXTChapterDetectionResult {
         let config = config.clamped()
         let ns = text as NSString
         let fullLength = ns.length
@@ -69,7 +75,9 @@ enum TXTChapterDetector {
             in: text,
             patterns: patterns,
             minTitleLength: minTitleLength,
-            maxTitleLength: maxTitleLength
+            maxTitleLength: maxTitleLength,
+            maxMatchesPerPattern: maxMatchesPerPattern,
+            maxSecondsPerPattern: maxSecondsPerPattern
         )
 
         if headings.isEmpty {
@@ -153,7 +161,9 @@ enum TXTChapterDetector {
         in text: String,
         patterns: [String],
         minTitleLength: Int,
-        maxTitleLength: Int
+        maxTitleLength: Int,
+        maxMatchesPerPattern: Int = 50_000,
+        maxSecondsPerPattern: TimeInterval = 2.5
     ) -> [(location: Int, title: String)] {
         let ns = text as NSString
         let fullLength = ns.length
@@ -163,9 +173,28 @@ enum TXTChapterDetector {
         for pattern in patterns {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { continue }
             guard !Task.isCancelled else { return [] }
+            let startTime = CFAbsoluteTimeGetCurrent()
+            var step = 0
+            var matchCount = 0
+            var cancelled = false
             regex.enumerateMatches(in: text, options: [.reportProgress], range: fullRange) { match, _, stop in
-                if Task.isCancelled { stop.pointee = true; return }
-                guard let match, match.range.length <= maxTitleLength * 8 else { return }
+                if Task.isCancelled {
+                    cancelled = true
+                    stop.pointee = true
+                    return
+                }
+                step += 1
+                if step == 1 || step % 64 == 0,
+                   CFAbsoluteTimeGetCurrent() - startTime > maxSecondsPerPattern
+                {
+                    stop.pointee = true
+                    return
+                }
+                guard let match else { return }
+                matchCount += 1
+                let reachedLimit = matchCount >= maxMatchesPerPattern
+                defer { if reachedLimit { stop.pointee = true } }
+                guard match.range.length <= maxTitleLength * 8 else { return }
                 let raw = ns.substring(with: match.range)
                 let title = raw
                     .replacingOccurrences(of: "\r", with: " ")
@@ -174,7 +203,9 @@ enum TXTChapterDetector {
                 guard title.count >= minTitleLength, title.count <= maxTitleLength else { return }
                 candidates.append((match.range.location, match.range.length, title))
             }
+            if cancelled { return [] }
         }
+        if Task.isCancelled { return [] }
         candidates.sort {
             if $0.location != $1.location { return $0.location < $1.location }
             return $0.length > $1.length
@@ -296,7 +327,9 @@ enum TXTRenderSanitizer {
     static func sanitize(
         text: String,
         rules: [TXTRenderRule],
-        conversion: ChineseConversionMode
+        conversion: ChineseConversionMode,
+        maxMatchesPerRule: Int = 100_000,
+        timeBudgetSeconds: TimeInterval = 2.5
     ) -> SanitizedTXT {
         let originalUTF16 = text.utf16.count
         let identityMap = Array(0...originalUTF16)
@@ -315,13 +348,41 @@ enum TXTRenderSanitizer {
         var currentText = text
         var currentMap = identityMap
         for rule in activeRules {
+            guard !Task.isCancelled else { break }
             guard currentText.utf16.count <= maximumRenderedUTF16 else { break }
             let template = rule.replacement
             guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.anchorsMatchLines]) else { continue }
             let ns = currentText as NSString
             let fullLength = ns.length
             let fullRange = NSRange(location: 0, length: fullLength)
-            let matches = regex.matches(in: currentText, options: [], range: fullRange)
+            var matches: [NSTextCheckingResult] = []
+            var aborted = false
+            var step = 0
+            let startTime = CFAbsoluteTimeGetCurrent()
+            regex.enumerateMatches(in: currentText, options: [.reportProgress], range: fullRange) { match, _, stop in
+                if Task.isCancelled {
+                    aborted = true
+                    stop.pointee = true
+                    return
+                }
+                step += 1
+                if step == 1 || step % 64 == 0,
+                   CFAbsoluteTimeGetCurrent() - startTime > timeBudgetSeconds
+                {
+                    aborted = true
+                    stop.pointee = true
+                    return
+                }
+                guard let match else { return }
+                if matches.count >= maxMatchesPerRule {
+                    aborted = true
+                    stop.pointee = true
+                    return
+                }
+                matches.append(match)
+            }
+            if Task.isCancelled { break }
+            guard !aborted else { continue }
             guard !matches.isEmpty else { continue }
 
             let result = NSMutableString()
@@ -382,7 +443,7 @@ enum TXTRenderSanitizer {
             currentMap = newMap
         }
 
-        if conversion != .none {
+        if !Task.isCancelled && conversion != .none {
             let converted = ChineseVariantConverter.convertPreservingMap(
                 currentText,
                 mode: conversion,

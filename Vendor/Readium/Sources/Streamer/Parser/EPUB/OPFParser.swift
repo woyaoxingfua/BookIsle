@@ -42,6 +42,7 @@ final class OPFParser: Loggable {
 
     /// List of metadata declared in the package.
     private let metas: OPFMetaList
+    private lazy var bodyFont = metas["duokan-body-font"].first?.content
 
     /// Encryption information, indexed by resource HREF.
     private let encryptions: [RelativeURL: Encryption]
@@ -195,6 +196,16 @@ final class OPFParser: Loggable {
         }
 
         var properties = parseStringProperties(stringProperties)
+        if spineItem != nil, let font = bodyFont, !font.isEmpty, font.utf8.count <= 128 {
+            properties["duokan-body-font"] = .string(font)
+        }
+        // Preserve the author's page intent across the OPF -> Link boundary.
+        if let mode = stringProperties.first(where: {
+            ["duokan-page-fullscreen", "duokan-page-fitwindow",
+             "duokan-page-fullscreen-spread-left", "duokan-page-fullscreen-spread-right"].contains($0)
+        }) {
+            properties["duokan-page"] = .string(mode)
+        }
 
         if let encryption = encryptions[href]?.jsonObject, !encryption.isEmpty {
             properties["encrypted"] = .object(encryption)

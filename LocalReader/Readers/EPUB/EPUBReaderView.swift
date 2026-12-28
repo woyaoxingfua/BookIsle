@@ -9,23 +9,58 @@ import WebKit
 @MainActor
 enum LocalReaderWebPolicy {
     private static var cachedRuleList: WKContentRuleList?
+    private static var fallbackAttempted = false
+    private(set) static var isBlockingRuleActive = false
 
     static func remoteBlockingRuleList() async -> WKContentRuleList? {
         if let cachedRuleList {
             return cachedRuleList
         }
+        let identifier = "LocalReaderBlockRemoteResources"
+        let fallbackIdentifier = "LocalReaderBlockRemoteResourcesFallback"
         let rules = """
         [
           {"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}},
           {"trigger":{"url-filter":"^wss?://"},"action":{"type":"block"}}
         ]
         """
-        let compiled = try? await WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "LocalReaderBlockRemoteResources",
-            encodedContentRuleList: rules
-        )
-        cachedRuleList = compiled
-        return compiled
+        var resolved: WKContentRuleList?
+        do {
+            resolved = try await WKContentRuleListStore.default().compileContentRuleList(
+                forIdentifier: identifier,
+                encodedContentRuleList: rules
+            )
+        } catch {
+            NSLog("LocalReaderWebPolicy：编译离线防线规则失败：%@", String(describing: error))
+            resolved = try? await WKContentRuleListStore.default().contentRuleList(
+                forIdentifier: identifier
+            )
+        }
+        if resolved == nil {
+            fallbackAttempted = true
+            let fallbackRules = """
+            [
+              {"trigger":{"url-filter":"^https?://"},"action":{"type":"block"}}
+            ]
+            """
+            do {
+                resolved = try await WKContentRuleListStore.default().compileContentRuleList(
+                    forIdentifier: fallbackIdentifier,
+                    encodedContentRuleList: fallbackRules
+                )
+            } catch {
+                NSLog("LocalReaderWebPolicy：兜底离线防线规则编译失败：%@", String(describing: error))
+                isBlockingRuleActive = false
+                return nil
+            }
+        }
+        guard let resolved else {
+            isBlockingRuleActive = false
+            return nil
+        }
+        cachedRuleList = resolved
+        isBlockingRuleActive = true
+        return resolved
     }
 }
 
@@ -98,6 +133,8 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var isNavigatorReady = false
     private var pendingJumpLocator: Locator?
+    private var jumpTask: Task<Void, Never>?
+    private var turningPage = false
     private let loadingIndicator = UIActivityIndicatorView(style: .medium)
     private let loadingLabel = UILabel()
     private var footnoteView: FootnotePreviewView?
@@ -172,38 +209,24 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         center.jumpHandler = { [weak self] locator in
             self?.jump(to: locator)
         }
+        center.returnFromEPUBJump = { [weak self] in
+            guard let self, let target = self.center.epubReturnLocation else { return }
+            self.jump(to: target, returning: true)
+        }
         center.jumpToProgressionHandler = { [weak self] fraction in
-            guard let self, let publication = self.publication else { return }
+            guard let self, let publication = self.publication, fraction.isFinite else { return }
             let clamped = min(max(fraction, 0), 1)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if case let .success(positions) = await publication.positions(), !positions.isEmpty {
-                    let index = min(max(Int((clamped * Double(max(positions.count - 1, 0))).rounded()), 0), positions.count - 1)
-                    let target = positions[index]
-                    guard self.isNavigatorReady, let navigator = self.navigator else {
-                        self.pendingJumpLocator = target
-                        return
-                    }
-                    _ = await navigator.go(to: target)
-                } else if let idx = ReaderChapterScrubber.currentChapterIndex(in: self.center.toc, progression: clamped),
-                          self.center.toc.indices.contains(idx) {
-                    self.jump(to: self.center.toc[idx].locator)
-                }
+            self.scheduleJump {
+                if let location = await publication.locate(progression: clamped) { return location }
+                guard let idx = ReaderChapterScrubber.currentChapterIndex(in: self.center.toc, progression: clamped),
+                      self.center.toc.indices.contains(idx),
+                      case let .epub(data) = self.center.toc[idx].locator else { return nil }
+                return try? Locator(jsonData: data)
             }
         }
         center.stepPageHandler = { [weak self] delta in
-            guard let self, let navigator = self.navigator, delta != 0 else { return false }
-            Task { @MainActor in
-                let options = NavigatorGoOptions(animated: true)
-                if delta > 0 {
-                    let moved = await navigator.goForward(options: options)
-                    if !moved {
-                        self.center.onReachBookEnd?()
-                    }
-                } else {
-                    _ = await navigator.goBackward(options: options)
-                }
-            }
+            guard let self, delta != 0, self.navigator != nil else { return false }
+            Task { @MainActor [weak self] in await self?.turnPage(forward: delta > 0) }
             return true
         }
 
@@ -211,6 +234,17 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.applyHighlights()
+            }
+            .store(in: &cancellables)
+
+        center.$epubArtworkFill
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] fill in
+                guard let self else { return }
+                for web in self.loadedWebViews.allObjects {
+                    self.applyArtworkFit(fill, to: web)
+                }
             }
             .store(in: &cancellables)
 
@@ -227,6 +261,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     }
 
     deinit {
+        jumpTask?.cancel()
         openTask?.cancel()
     }
 
@@ -251,6 +286,10 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             applyHighlights()
         }
         if let navigator {
+            if previous.showReaderHeader != preferences.showReaderHeader ||
+                previous.showReaderFooter != preferences.showReaderFooter {
+                navigator.refreshReadingInsets()
+            }
             if previous.customFontID != preferences.customFontID,
                needsFontDeclarationReload()
             {
@@ -364,6 +403,11 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             footnoteView?.dismiss(animated: false)
         }
         navigator.delegate = self
+        navigator.onStandaloneArtworkStateChange = { [weak self] isArtwork in
+            guard let self else { return }
+            self.center.epubShowsArtwork = isArtwork
+            if isArtwork { self.center.epubSectionPage = nil }
+        }
         self.navigator = navigator
 
         addChild(navigator)
@@ -387,12 +431,9 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                     isFixedLayout: self.isFixedLayout
                 ) {
                 case .previousPage:
-                    _ = await navigator.goBackward(options: NavigatorGoOptions(animated: true))
+                    await self.turnPage(forward: false)
                 case .nextPage:
-                    let moved = await navigator.goForward(options: NavigatorGoOptions(animated: true))
-                    if !moved {
-                        self.center.onReachBookEnd?()
-                    }
+                    await self.turnPage(forward: true)
                 case .toggleChrome:
                     self.onToggleChrome()
                 }
@@ -427,6 +468,16 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     private func loadTOC(publication: Publication) async {
         var entries: [TOCEntry] = []
         var serial = 0
+        var starts = [String: Double]()
+        if case let .success(groups) = await publication.positionsByReadingOrder() {
+            for group in groups {
+                if let first = group.first, let value = first.locations.totalProgression,
+                   (0...1).contains(value) {
+                    starts[first.href.string] = value
+                }
+            }
+        }
+        var boundaries = [Double?]()
 
         func visit(_ links: [ReadiumShared.Link], depth: Int) async {
             for link in links {
@@ -435,6 +486,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                    let data = try? locator.jsonData()
                 {
                     serial += 1
+                    boundaries.append(locator.locations.totalProgression ?? starts[locator.href.string])
                     let title = (link.title ?? locator.title ?? "未命名")
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     entries.append(
@@ -454,8 +506,31 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
 
         await visit(publication.manifest.tableOfContents, depth: 0)
         if !Task.isCancelled {
+            let progress = Self.chapterBoundaries(boundaries)
+            for index in entries.indices { entries[index].epubProgression = progress[index] }
             center.toc = entries
         }
+    }
+
+    /// Keep exact resource starts. Subsections in one file lack byte offsets,
+    /// so only their preview positions are interpolated. Jumps retain the anchors.
+    nonisolated static func chapterBoundaries(_ starts: [Double?]) -> [Double] {
+        guard !starts.isEmpty else { return [] }
+        var result = [Double](repeating: 0, count: starts.count)
+        var base = 0
+        result[0] = starts[0].flatMap { (0...1).contains($0) ? $0 : nil } ?? 0
+        for index in 1...starts.count {
+            let next = index == starts.count ? 1.0 : starts[index]
+            guard let next, next <= 1, next > result[base] || index == starts.count else { continue }
+            for i in (base + 1)..<index {
+                result[i] = result[base] + (next - result[base]) * Double(i - base) / Double(index - base)
+            }
+            if index < starts.count {
+                result[index] = next
+                base = index
+            }
+        }
+        return result
     }
 
     private func showError(_ message: String) {
@@ -498,7 +573,8 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
 
     private var selectedFontID: String? {
         guard let typography = center.epubTypography else { return preferences.customFontID }
-        return typography.preset == .original ? nil : typography.customFontID
+        if typography.preset == .original && !typography.overridePublisherFont { return nil }
+        return typography.customFontID
     }
 
     private func customFontFamilyNameForCurrentSelection() -> String? {
@@ -573,7 +649,12 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         if let typography {
             // Keep Readium's document-wide font and paragraph overrides off.
             // EPUBProseStyle applies the chosen metrics only to body paragraphs.
-            if typography.preset != .original { prefs.pageMargins = typography.margins }
+            if typography.preset != .original {
+                prefs.pageMargins = typography.margins
+            } else if !typography.pureLayout && abs(typography.fontSize - 19.0) > 0.01 {
+                // 原书模式仅调整基础字号；默认 19pt 保持零回归。
+                prefs.fontSize = max(0.6, min(2.0, typography.fontSize / 19.0))
+            }
             return prefs
         }
 
@@ -632,19 +713,49 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
 
     // MARK: - Navigation & progress
 
-    private func jump(to locator: ReadingLocator) {
-        guard case let .epub(data) = locator else { return }
-        guard let decoded = try? Locator(jsonData: data) else { return }
-        guard isNavigatorReady, let navigator else {
-            pendingJumpLocator = decoded
-            return
+    private func turnPage(forward: Bool) async {
+        guard !turningPage, isNavigatorReady, let navigator, navigator.isReadyForPageTurn else { return }
+        turningPage = true
+        defer { turningPage = false }
+        let options = NavigatorGoOptions(animated: !UIAccessibility.isReduceMotionEnabled)
+        if forward {
+            let moved = await navigator.goForward(options: options)
+            if !moved, self.navigator === navigator, navigator.isOnLastLoadedSpread {
+                center.onReachBookEnd?()
+            }
+        } else {
+            _ = await navigator.goBackward(options: options)
         }
-        Task { [weak navigator] in
-            _ = await navigator?.go(to: decoded)
+    }
+
+    private func jump(to locator: ReadingLocator, returning: Bool = false) {
+        guard case let .epub(data) = locator, let decoded = try? Locator(jsonData: data) else { return }
+        scheduleJump(returning: returning) { decoded }
+    }
+
+    private func scheduleJump(returning: Bool = false, resolve: @escaping @MainActor () async -> Locator?) {
+        // Let a navigation already inside Readium finish. Discard stale slider lookups.
+        let previous = jumpTask
+        previous?.cancel()
+        jumpTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard !Task.isCancelled, let target = await resolve(), !Task.isCancelled, let self else { return }
+            guard self.isNavigatorReady, let navigator = self.navigator else {
+                self.pendingJumpLocator = target
+                return
+            }
+            let origin = self.center.currentLocator
+            guard await navigator.go(to: target), self.navigator === navigator else { return }
+            if returning {
+                self.center.epubReturnLocation = nil
+            } else if let origin {
+                self.center.epubReturnLocation = origin
+            }
         }
     }
 
     private func report(_ locator: Locator) {
+        center.epubShowsArtwork = navigator?.isShowingStandaloneArtwork == true
         guard let data = try? locator.jsonData() else { return }
         let progression = min(max(locator.locations.totalProgression ?? locator.locations.progression ?? 0, 0), 1)
         let title = locator.title ?? "正文"
@@ -693,7 +804,24 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     ) {}
 
     func navigatorContentInset(_ navigator: VisualNavigator) -> UIEdgeInsets? {
-        nil
+        guard !isFixedLayout else { return nil }
+        var inset = view.window?.safeAreaInsets ?? view.safeAreaInsets
+        let minimum: CGFloat = view.traitCollection.verticalSizeClass == .compact ? 12 : 16
+        inset.top = max(minimum, inset.top + (preferences.showReaderHeader ? 28 : 0))
+        inset.bottom = max(minimum, inset.bottom + (preferences.showReaderFooter ? 24 : 0))
+        return inset
+    }
+
+    /// Readium reports the visible fraction of the current XHTML file.
+    /// Ignore transient measurements while repaginating and never label scroll offsets as pages.
+    nonisolated static func sectionPage(_ range: ClosedRange<Double>) -> String? {
+        let span = range.upperBound - range.lowerBound
+        guard span > 0, range.lowerBound >= 0, range.upperBound <= 1 else { return nil }
+        let count = (1 / span).rounded()
+        let offset = (range.lowerBound / span).rounded()
+        guard count >= 2, count <= 100_000, offset < count,
+              abs(count - 1 / span) < 0.05, abs(offset - range.lowerBound / span) < 0.05 else { return nil }
+        return "\(Int(offset) + 1) / \(Int(count))"
     }
 
     func navigator(_ navigator: VisualNavigator, presentationDidChange presentation: VisualNavigatorPresentation) {}
@@ -723,7 +851,15 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     func navigator(
         _ navigator: any ViewportObservingNavigator,
         viewportDidChange viewport: NavigatorViewport?
-    ) {}
+    ) {
+        center.epubShowsArtwork = self.navigator?.isShowingStandaloneArtwork == true
+        if let viewport, viewport.resources.count == 1, let resource = viewport.resources.first,
+           !isFixedLayout, !center.epubShowsArtwork, preferences.pageTurnMode != .verticalScroll {
+            center.epubSectionPage = Self.sectionPage(resource.progression)
+        } else {
+            center.epubSectionPage = nil
+        }
+    }
 
     func navigator(
         _ navigator: EPUBNavigatorViewController,
@@ -736,6 +872,22 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             userContentController.removeScriptMessageHandler(forName: EPUBReaderScript.messageHandlerName)
             userContentController.add(messageProxy, name: EPUBReaderScript.messageHandlerName)
         }
+        if !isFixedLayout {
+            userContentController.addUserScript(WKUserScript(
+                source: EPUBReaderScript.publisherLayout,
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true
+            ))
+            let variants = publication?.resources.compactMap { link -> String? in
+                guard link.href.contains("~slim."),
+                      let url = URLComponents(string: link.href), url.scheme == nil, url.host == nil,
+                      BatchImportService.isSafeArchivePath(url.path) else { return nil }
+                return url.path
+            } ?? []
+            userContentController.addUserScript(WKUserScript(
+                source: EPUBReaderScript.artwork(variants: variants, fill: center.epubArtworkFill),
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true
+            ))
+        }
         if let prose = EPUBProseStyle.script(
             typography: center.epubTypography, fixed: isFixedLayout,
             customFont: customFontFamilyNameForCurrentSelection()
@@ -744,10 +896,26 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                 source: prose, injectionTime: .atDocumentEnd, forMainFrameOnly: true
             ))
         }
+        if let fontOverride = EPUBProseStyle.fontOverrideScript(
+            typography: center.epubTypography, fixed: isFixedLayout,
+            customFont: customFontFamilyNameForCurrentSelection()
+        ) {
+            userContentController.addUserScript(WKUserScript(
+                source: fontOverride, injectionTime: .atDocumentEnd, forMainFrameOnly: true
+            ))
+        }
+        if let pureLayout = EPUBProseStyle.pureLayoutScript(
+            typography: center.epubTypography, fixed: isFixedLayout,
+            customFont: customFontFamilyNameForCurrentSelection()
+        ) {
+            userContentController.addUserScript(WKUserScript(
+                source: pureLayout, injectionTime: .atDocumentEnd, forMainFrameOnly: true
+            ))
+        }
         let script = WKUserScript(
             source: EPUBReaderScript.makeUserScript(initialConversion: preferences.chineseConversion),
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: false
+            forMainFrameOnly: true
         )
         userContentController.addUserScript(script)
     }
@@ -755,6 +923,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     // MARK: - Injected WebKit bridge
 
     fileprivate func handleScriptMessage(_ message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame else { return }
         guard message.name == EPUBReaderScript.messageHandlerName,
               let body = message.body as? [String: Any],
               let type = body["type"] as? String
@@ -763,21 +932,16 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         case "ready":
             if let webView = message.webView {
                 loadedWebViews.add(webView)
+                applyArtworkFit(center.epubArtworkFill, to: webView)
                 Self.applyCanvasTheme(preferences.theme, to: webView)
                 applyVariant(to: webView)
             }
         case "footnote":
             let label = body["label"] as? String ?? ""
             let text = body["text"] as? String ?? ""
-            showFootnote(title: label, htmlOrText: text, isHTML: false)
+            showFootnote(title: label, htmlOrText: text, isHTML: false, runs: body["runs"] as? [[String: Any]])
         case "image":
-            if let dataURL = body["dataURL"] as? String,
-               let image = Self.image(fromDataURL: dataURL)
-            {
-                presentImageZoom(image)
-            } else if let src = body["src"] as? String {
-                Task { [weak self] in await self?.openEmbeddedImage(src) }
-            }
+            handleImageMessage(body)
         default:
             break
         }
@@ -798,6 +962,11 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         case .simplifiedToTraditional: return "s2t"
         case .traditionalToSimplified: return "t2s"
         }
+    }
+
+    private func applyArtworkFit(_ fill: Bool, to webView: WKWebView) {
+        let script = "window.__lrSetArtworkFill?.(\(fill ? "true" : "false"))"
+        webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
     private func applyVariant(to webView: WKWebView) {
@@ -827,7 +996,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         }
     }
 
-    private func showFootnote(title: String?, htmlOrText: String, isHTML: Bool) {
+    private func showFootnote(title: String?, htmlOrText: String, isHTML: Bool, runs: [[String: Any]]? = nil) {
         let plain = isHTML ? Self.plainText(fromHTML: htmlOrText) : htmlOrText
         let converted = ChineseVariantConverter.convert(plain, mode: preferences.chineseConversion)
         let trimmedTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -839,36 +1008,104 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             title: displayTitle,
             text: converted,
             theme: preferences.theme,
-            maxWidth: width
+            maxWidth: width,
+            runs: runs, conversion: preferences.chineseConversion
         )
         footnoteView?.present()
     }
 
-    private func openEmbeddedImage(_ src: String) async {
-        // A WebKit URL may have a local server prefix. Only use it to match
-        // a unique local manifest entry. Never fetch the message URL itself.
-        guard let publication, let path = URLComponents(string: src)?.path else { return }
+    private func handleImageMessage(_ body: [String: Any]) {
+        let caption = body["caption"] as? String
+        let clickedImage = (body["dataURL"] as? String).flatMap { Self.image(fromDataURL: $0) }
+        let rawItems = body["items"] as? [[String: Any]] ?? []
+        var items: [EPUBImageGalleryItem] = rawItems.compactMap { entry in
+            guard let src = entry["src"] as? String, !src.isEmpty else { return nil }
+            return EPUBImageGalleryItem(image: nil, src: src, caption: entry["caption"] as? String)
+        }
+        let rawIndex = (body["index"] as? Int) ?? (body["index"] as? NSNumber)?.intValue ?? 0
+        if !items.isEmpty {
+            let index = min(max(rawIndex, 0), items.count - 1)
+            if let clickedImage {
+                let existing = items[index]
+                items[index] = EPUBImageGalleryItem(
+                    image: clickedImage, src: existing.src, caption: existing.caption
+                )
+                presentImageGallery(items: items, initialIndex: index)
+            } else if let src = body["src"] as? String {
+                Task { [weak self] in
+                    guard let self else { return }
+                    let image = await self.loadEmbeddedImage(from: src)
+                    guard !Task.isCancelled else { return }
+                    if let image {
+                        var updated = items
+                        let existing = updated[index]
+                        updated[index] = EPUBImageGalleryItem(
+                            image: image, src: existing.src, caption: existing.caption
+                        )
+                        self.presentImageGallery(items: updated, initialIndex: index)
+                    } else {
+                        self.presentImageUnavailableAlert()
+                    }
+                }
+            }
+            return
+        }
+        if let clickedImage {
+            presentImageZoom(clickedImage, caption: caption)
+        } else if let src = body["src"] as? String {
+            Task { [weak self] in await self?.openEmbeddedImage(src, caption: caption) }
+        }
+    }
+
+    /// 仅将消息中的本地路径匹配到唯一清单资源并安全读取，绝不直接请求消息 URL。
+    private func loadEmbeddedImage(from src: String) async -> UIImage? {
+        guard let publication, let path = URLComponents(string: src)?.path else { return nil }
         let matches = publication.resources.filter { link in
             guard let parts = URLComponents(string: link.href), parts.scheme == nil, parts.host == nil,
                   BatchImportService.isSafeArchivePath(parts.path) else { return false }
             return path == parts.path || path.hasSuffix("/" + parts.path)
         }
         let limit: UInt64 = 16 * 1024 * 1024
-        if matches.count == 1, let link = matches.first, let resource = publication.get(link),
-           case let .success(bytes) = await resource.read(range: 0..<(limit + 1)),
-           bytes.count <= limit, let image = UIImage(data: bytes), self.publication === publication,
-           viewIfLoaded?.window != nil {
-            presentImageZoom(image)
-        } else if viewIfLoaded?.window != nil && presentedViewController == nil {
-            let alert = UIAlertController(title: "无法放大图片", message: "书内图片不可用或过大。", preferredStyle: .alert)
-            alert.addAction(UIAlertAction(title: "知道了", style: .default))
-            present(alert, animated: true)
+        guard matches.count == 1, let link = matches.first, let resource = publication.get(link),
+              case let .success(bytes) = await resource.read(range: 0..<(limit + 1)),
+              bytes.count <= limit, let image = UIImage(data: bytes),
+              self.publication === publication else { return nil }
+        return image
+    }
+
+    private func openEmbeddedImage(_ src: String, caption: String?) async {
+        guard viewIfLoaded?.window != nil else { return }
+        if let image = await loadEmbeddedImage(from: src) {
+            guard !Task.isCancelled, viewIfLoaded?.window != nil else { return }
+            presentImageZoom(image, caption: caption)
+        } else {
+            presentImageUnavailableAlert()
         }
     }
 
-    private func presentImageZoom(_ image: UIImage) {
+    private func presentImageUnavailableAlert() {
+        guard viewIfLoaded?.window != nil, presentedViewController == nil else { return }
+        let alert = UIAlertController(title: "无法放大图片", message: "书内图片不可用或过大。", preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "知道了", style: .default))
+        present(alert, animated: true)
+    }
+
+    private func presentImageZoom(_ image: UIImage, caption: String?) {
         guard presentedViewController == nil else { return }
-        let viewer = ImageZoomViewController(image: image)
+        let viewer = ImageZoomViewController(image: image, caption: caption)
+        present(viewer, animated: true)
+    }
+
+    private func presentImageGallery(items: [EPUBImageGalleryItem], initialIndex: Int) {
+        guard viewIfLoaded?.window != nil, presentedViewController == nil else { return }
+        let viewer = ImageZoomViewController(
+            items: items,
+            initialIndex: initialIndex,
+            imageLoader: { [weak self] src in
+                guard let self else { return nil }
+                return await self.loadEmbeddedImage(from: src)
+            }
+        )
         present(viewer, animated: true)
     }
 

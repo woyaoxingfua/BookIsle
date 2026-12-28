@@ -56,6 +56,11 @@ struct SelectionDraft: Identifiable {
 }
 
 enum ReaderPullDownBookmarkPolicy {
+    /// 触发书签切换所需的最小下拉距离（pt）。
+    static let toggleThreshold: CGFloat = 56
+    /// 允许的最大横向偏移（pt），超过后取消本次切换。
+    static let toggleHorizontalTolerance: CGFloat = 72
+
     static func accepts(start: CGPoint, size: CGSize, velocity: CGPoint, scrolling: Bool) -> Bool {
         guard start.x > ReaderBrightnessPolicy.edgeWidth,
               start.x < size.width,
@@ -66,7 +71,7 @@ enum ReaderPullDownBookmarkPolicy {
     }
 
     static func shouldToggle(translation: CGSize) -> Bool {
-        translation.height >= 56 && abs(translation.width) <= 72
+        translation.height >= toggleThreshold && abs(translation.width) <= toggleHorizontalTolerance
     }
 }
 
@@ -129,6 +134,10 @@ struct ReaderContainerView: View {
         env.books.first(where: { $0.id == bookId })
     }
 
+    private var immersiveArtwork: Bool {
+        book?.format == .epub && center.epubShowsArtwork
+    }
+
     var body: some View {
         ZStack {
             (env.activeCustomTheme?.swiftUIBackground ?? env.preferences.theme.swiftUIBackground)
@@ -159,12 +168,14 @@ struct ReaderContainerView: View {
                         .foregroundStyle(env.preferences.theme.swiftUISecondary)
                 }
 
-                if !chromeVisible && didPrepare {
+                let usesEmbeddedStatusChrome = book.format == .txt && env.preferences.pageTurnMode != .verticalScroll
+                if !chromeVisible && didPrepare && !immersiveArtwork && !usesEmbeddedStatusChrome {
                     ReaderStatusOverlay(
                         title: center.currentTitle.isEmpty ? book.title : center.currentTitle,
                         progression: center.progression,
                         textColor: env.activeCustomTheme?.swiftUISecondary ?? env.preferences.theme.swiftUISecondary,
                         horizontalPadding: CGFloat(env.preferences.horizontalPadding),
+                        sectionPage: book.format == .epub && env.preferences.pageTurnMode != .verticalScroll ? center.epubSectionPage : nil,
                         showHeader: env.preferences.showReaderHeader,
                         showFooter: env.preferences.showReaderFooter
                     )
@@ -215,6 +226,8 @@ struct ReaderContainerView: View {
                     .accessibilityHidden(true)
             }
         }
+        .statusBarHidden(immersiveArtwork && !chromeVisible)
+        .persistentSystemOverlays(immersiveArtwork && !chromeVisible ? .hidden : .automatic)
         .modifier(ReaderExitEffect(
             motion: exitMotion,
             enabled: didPrepare && panel == nil && selectionDraft == nil && book != nil,
@@ -225,6 +238,7 @@ struct ReaderContainerView: View {
         .modifier(ReaderPullDownBookmarkModifier(
             enabled: didPrepare && panel == nil && selectionDraft == nil && book != nil && !chromeVisible,
             scrolling: book?.format == .pdf || env.preferences.pageTurnMode == .verticalScroll,
+            isBookmarked: currentBookmark != nil,
             onToggleBookmark: {
                 let added = toggleBookmarkWithFeedback()
                 if let added {
@@ -340,7 +354,9 @@ struct ReaderContainerView: View {
                         guard self.book?.fileName == book.fileName else { return }
                         selectionDraft = SelectionDraft(selection: selection)
                     },
-                    onToggleChrome: toggleChrome
+                    onToggleChrome: toggleChrome,
+                    bookTitle: book.title,
+                    chromeVisible: chromeVisible
                 )
             case .pdf:
                 PDFReaderView(
@@ -371,8 +387,7 @@ struct ReaderContainerView: View {
                     },
                     onToggleChrome: toggleChrome
                 )
-                .safeAreaPadding(.top, env.preferences.showReaderHeader ? 28 : 0)
-                .safeAreaPadding(.bottom, env.preferences.showReaderFooter ? 24 : 0)
+                // Readium reserves status rows per spread so artwork stays edge to edge.
             }
         } else {
             ProgressView("正在准备文件…")
@@ -674,6 +689,34 @@ struct ReaderContainerView: View {
             }
 
             Spacer(minLength: 0)
+
+            if book.format == .epub, center.epubReturnLocation != nil, !isScrubbingProgress {
+                Button {
+                    center.returnFromEPUBJump?()
+                } label: {
+                    Label("返回跳转前", systemImage: "arrow.uturn.backward")
+                        .font(.subheadline.weight(.medium))
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(.regularMaterial, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .padding(.bottom, 10)
+                .accessibilityIdentifier("reader-epub-return")
+            }
+
+            if immersiveArtwork {
+                Picker("插图显示", selection: $center.epubArtworkFill) {
+                    Text("铺满屏幕").tag(true)
+                    Text("看全图").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 224)
+                .padding(6)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
+                .padding(.bottom, 12)
+                .accessibilityIdentifier("reader-artwork-fit")
+            }
 
             if isScrubbingProgress {
                 let preview = ReaderChapterScrubber.previewTitle(in: center.toc, progression: scrubValue) ?? book.title
@@ -998,9 +1041,209 @@ struct ReaderContainerView: View {
     }
 }
 
+/// 顶部下拉书签指示条：纯 UIKit 胶囊视图，只负责视觉反馈，不拦截触摸也不进入无障碍树。
+@MainActor
+private final class ReaderPullDownBookmarkIndicator: UIView {
+    private static let idleBackgroundColor = UIColor.secondarySystemBackground
+    private static let idleTextColor = UIColor.label
+    private static let idleIconColor = UIColor.secondaryLabel
+    private static let addHighlightColor = UIColor.systemOrange
+    private static let removeHighlightColor = UIColor.systemRed
+
+    private let capsuleView = UIView()
+    private let iconView = UIImageView()
+    private let titleLabel = UILabel()
+
+    private let capsuleHeight: CGFloat = 40
+    private let horizontalPadding: CGFloat = 14
+    private let iconSize: CGFloat = 18
+    private let iconSpacing: CGFloat = 7
+    private let minCapsuleWidth: CGFloat = 148
+
+    private var isBookmarked = false
+    private var isArmed = false
+    private var capsuleSize = CGSize(width: 148, height: 40)
+    /// 隐藏状态下的胶囊中心 y：胶囊底边紧贴宿主 safeAreaInsets.top 上方。
+    private var dockedCenterY: CGFloat = 0
+    /// 下拉到阈值时的最大下移距离。
+    private var maxPullOffset: CGFloat = 52
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureSubviews()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func configureSubviews() {
+        isUserInteractionEnabled = false
+        isAccessibilityElement = false
+        accessibilityElementsHidden = true
+        backgroundColor = .clear
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+
+        capsuleView.isUserInteractionEnabled = false
+        capsuleView.isAccessibilityElement = false
+        capsuleView.accessibilityElementsHidden = true
+        capsuleView.backgroundColor = Self.idleBackgroundColor
+        capsuleView.layer.cornerCurve = .continuous
+        capsuleView.layer.cornerRadius = capsuleHeight / 2
+        capsuleView.layer.shadowColor = UIColor.black.cgColor
+        capsuleView.layer.shadowOpacity = 0.16
+        capsuleView.layer.shadowRadius = 9
+        capsuleView.layer.shadowOffset = CGSize(width: 0, height: 4)
+        addSubview(capsuleView)
+
+        iconView.isUserInteractionEnabled = false
+        iconView.isAccessibilityElement = false
+        iconView.contentMode = .scaleAspectFit
+        iconView.tintColor = Self.idleIconColor
+        capsuleView.addSubview(iconView)
+
+        titleLabel.isUserInteractionEnabled = false
+        titleLabel.isAccessibilityElement = false
+        titleLabel.font = .systemFont(ofSize: 14, weight: .semibold)
+        titleLabel.textAlignment = .center
+        titleLabel.textColor = Self.idleTextColor
+        titleLabel.numberOfLines = 1
+        capsuleView.addSubview(titleLabel)
+
+        alpha = 0
+        isHidden = true
+    }
+
+    /// 下拉开始：把指示条停靠在宿主安全区顶部上方并保持透明隐藏。
+    func prepare(in host: UIView, isBookmarked: Bool) {
+        self.isBookmarked = isBookmarked
+        isArmed = false
+        frame = host.bounds
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        capsuleView.transform = .identity
+        iconView.transform = .identity
+        refreshContent()
+        dockedCenterY = host.safeAreaInsets.top - capsuleSize.height / 2
+        maxPullOffset = capsuleSize.height + 12
+        capsuleView.center = CGPoint(x: bounds.midX, y: dockedCenterY)
+        alpha = 0
+        isHidden = true
+    }
+
+    /// 切换阈值状态：越界时高亮变色、切换文案并弹性放大；退回时还原。
+    func setArmed(_ armed: Bool, animated: Bool) {
+        guard isArmed != armed else { return }
+        isArmed = armed
+        refreshContent()
+        capsuleView.center.x = bounds.midX
+        let targetTransform = armed ? CGAffineTransform(scaleX: 1.08, y: 1.08) : .identity
+        if animated {
+            UIView.animate(
+                springDuration: 0.24,
+                bounce: 0.28,
+                initialSpringVelocity: 0.6,
+                delay: 0,
+                options: [.allowUserInteraction, .beginFromCurrentState]
+            ) {
+                self.capsuleView.transform = targetTransform
+            }
+        } else {
+            capsuleView.transform = targetTransform
+        }
+    }
+
+    /// 拖拽过程中书签状态变化时同步文案与图标，不打断当前位移。
+    func setBookmarked(_ bookmarked: Bool) {
+        guard isBookmarked != bookmarked else { return }
+        isBookmarked = bookmarked
+        refreshContent()
+        capsuleView.center.x = bounds.midX
+    }
+
+    /// 按宿主坐标下的下拉位移更新跟手位置、渐显与图标旋转缩放。
+    func update(translation: CGSize, in host: UIView) {
+        dockedCenterY = host.safeAreaInsets.top - capsuleSize.height / 2
+        let threshold = ReaderPullDownBookmarkPolicy.toggleThreshold
+        let pull = max(0, translation.height)
+        let progress = min(max(pull / threshold, 0), 1)
+        // smoothstep 缓动使起步柔和、接近阈值时自然收敛。
+        let eased = progress * progress * (3 - 2 * progress)
+        // 超过阈值后继续按阻尼系数小幅跟手，避免指示条被拉得过远。
+        let overshoot = min(max(pull - threshold, 0) * 0.16, 8)
+        let offset = maxPullOffset * eased + overshoot
+        alpha = min(max(pull / (threshold * 0.6), 0), 1)
+        capsuleView.center = CGPoint(x: bounds.midX, y: dockedCenterY + offset)
+        let iconScale = 1 + 0.14 * progress
+        iconView.transform = CGAffineTransform(rotationAngle: -0.3 * progress)
+            .scaledBy(x: iconScale, y: iconScale)
+        isHidden = alpha <= 0
+    }
+
+    /// 松手或取消后弹性收回安全区顶部并淡出。
+    func retract(completion: @escaping () -> Void) {
+        let targetCenter = CGPoint(x: bounds.midX, y: dockedCenterY)
+        UIView.animate(
+            springDuration: 0.3,
+            bounce: 0.2,
+            initialSpringVelocity: 0.4,
+            delay: 0,
+            options: [.allowUserInteraction, .beginFromCurrentState]
+        ) { [weak self] in
+            guard let self else { return }
+            self.capsuleView.center = targetCenter
+            self.capsuleView.transform = .identity
+            self.iconView.transform = .identity
+            self.alpha = 0
+        } completion: { [weak self] _ in
+            guard self != nil else { return }
+            completion()
+        }
+    }
+
+    /// 立即取消进行中的动画（移出层级前调用）。
+    func cancelAnimations() {
+        layer.removeAllAnimations()
+        capsuleView.layer.removeAllAnimations()
+        iconView.layer.removeAllAnimations()
+        titleLabel.layer.removeAllAnimations()
+    }
+
+    /// 刷新文案、配色、图标与胶囊尺寸。
+    private func refreshContent() {
+        applyCopyAndColors()
+        let textWidth = ceil(titleLabel.sizeThatFits(CGSize(width: CGFloat.greatestFiniteMagnitude, height: capsuleHeight)).width)
+        let contentWidth = iconSize + iconSpacing + textWidth
+        let width = max(minCapsuleWidth, contentWidth + horizontalPadding * 2)
+        capsuleSize = CGSize(width: width, height: capsuleHeight)
+        capsuleView.bounds = CGRect(origin: .zero, size: capsuleSize)
+        capsuleView.layer.cornerRadius = capsuleSize.height / 2
+        let contentStartX = (capsuleSize.width - contentWidth) / 2
+        iconView.frame = CGRect(x: contentStartX, y: (capsuleHeight - iconSize) / 2, width: iconSize, height: iconSize)
+        titleLabel.frame = CGRect(x: contentStartX + iconSize + iconSpacing, y: 0, width: textWidth, height: capsuleHeight)
+    }
+
+    private func applyCopyAndColors() {
+        if isArmed {
+            titleLabel.text = isBookmarked ? "松手移除书签" : "松手添加书签"
+            capsuleView.backgroundColor = isBookmarked ? Self.removeHighlightColor : Self.addHighlightColor
+            titleLabel.textColor = .white
+            iconView.tintColor = .white
+        } else {
+            titleLabel.text = isBookmarked ? "下拉移除书签" : "下拉添加书签"
+            capsuleView.backgroundColor = Self.idleBackgroundColor
+            titleLabel.textColor = Self.idleTextColor
+            iconView.tintColor = Self.idleIconColor
+        }
+        let symbolName = (isArmed || isBookmarked) ? "bookmark.fill" : "bookmark"
+        let configuration = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        iconView.image = UIImage(systemName: symbolName, withConfiguration: configuration)
+    }
+}
+
 private struct ReaderPullDownBookmarkModifier: ViewModifier {
     let enabled: Bool
     let scrolling: Bool
+    let isBookmarked: Bool
     let onToggleBookmark: () -> Void
     @Environment(\.scenePhase) private var scenePhase
 
@@ -1009,6 +1252,7 @@ private struct ReaderPullDownBookmarkModifier: ViewModifier {
             ReaderPullDownPan(
                 active: enabled && scenePhase == .active,
                 scrolling: scrolling,
+                isBookmarked: isBookmarked,
                 onToggle: onToggleBookmark
             )
         }
@@ -1018,12 +1262,13 @@ private struct ReaderPullDownBookmarkModifier: ViewModifier {
 private struct ReaderPullDownPan: UIViewRepresentable {
     let active: Bool
     let scrolling: Bool
+    let isBookmarked: Bool
     let onToggle: () -> Void
 
     func makeUIView(context: Context) -> Probe { Probe() }
 
     func updateUIView(_ view: Probe, context: Context) {
-        view.apply(active: active, scrolling: scrolling, onToggle: onToggle)
+        view.apply(active: active, scrolling: scrolling, isBookmarked: isBookmarked, onToggle: onToggle)
     }
 
     static func dismantleUIView(_ view: Probe, coordinator: ()) {
@@ -1034,7 +1279,17 @@ private struct ReaderPullDownPan: UIViewRepresentable {
     final class Probe: UIView, UIGestureRecognizerDelegate {
         private var active = false
         private var scrolling = false
+        private var isBookmarked = false
         private var onToggle: (() -> Void)?
+
+        private let impact = UIImpactFeedbackGenerator(style: .medium)
+        private let notification = UINotificationFeedbackGenerator()
+
+        private var indicator: ReaderPullDownBookmarkIndicator?
+        private weak var indicatorHost: UIView?
+        private var isArmed = false
+        private var isTrackingPull = false
+        private var animationToken = 0
 
         private lazy var pan: UIPanGestureRecognizer = {
             let recognizer = UIPanGestureRecognizer(target: self, action: #selector(handle))
@@ -1043,10 +1298,15 @@ private struct ReaderPullDownPan: UIViewRepresentable {
             return recognizer
         }()
 
-        func apply(active: Bool, scrolling: Bool, onToggle: @escaping () -> Void) {
+        func apply(active: Bool, scrolling: Bool, isBookmarked: Bool, onToggle: @escaping () -> Void) {
             self.active = active
             self.scrolling = scrolling
+            let bookmarkChanged = self.isBookmarked != isBookmarked
+            self.isBookmarked = isBookmarked
             self.onToggle = onToggle
+            if bookmarkChanged, isTrackingPull {
+                indicator?.setBookmarked(isBookmarked)
+            }
             if active {
                 if let window, pan.view !== window {
                     detach()
@@ -1059,11 +1319,17 @@ private struct ReaderPullDownPan: UIViewRepresentable {
 
         func detach() {
             pan.view?.removeGestureRecognizer(pan)
+            teardownIndicator()
         }
 
         override func willMove(toWindow newWindow: UIWindow?) {
             super.willMove(toWindow: newWindow)
-            if newWindow == nil { detach() }
+            if newWindow == nil {
+                detach()
+            } else if indicator != nil, pan.view !== newWindow {
+                // 窗口切换时立即清理当前拖拽指示，避免残留到旧窗口。
+                teardownIndicator()
+            }
         }
 
         override func didMoveToWindow() {
@@ -1083,6 +1349,110 @@ private struct ReaderPullDownPan: UIViewRepresentable {
                 responder = current.next
             }
             return window?.rootViewController?.presentedViewController?.view ?? window?.rootViewController?.view
+        }
+
+        private func beginPull() {
+            teardownIndicator()
+            guard active, let hostView = hostingRootView(), hostView.window != nil else { return }
+            isTrackingPull = true
+            isArmed = false
+            impact.prepare()
+            notification.prepare()
+            let indicator = ReaderPullDownBookmarkIndicator(frame: .zero)
+            indicator.prepare(in: hostView, isBookmarked: isBookmarked)
+            hostView.addSubview(indicator)
+            hostView.bringSubviewToFront(indicator)
+            self.indicator = indicator
+            indicatorHost = hostView
+        }
+
+        private func updatePull(_ recognizer: UIPanGestureRecognizer) {
+            guard active, isTrackingPull, let window,
+                  let hostView = hostingRootView(), hostView.window != nil,
+                  let indicator, indicatorHost === hostView, indicator.superview === hostView else {
+                // 拖拽中宿主或窗口发生变化：安全清理指示条，不执行书签切换。
+                teardownIndicator()
+                return
+            }
+            let policyTranslation = recognizer.translation(in: window)
+            let armed = ReaderPullDownBookmarkPolicy.shouldToggle(
+                translation: CGSize(width: policyTranslation.x, height: policyTranslation.y)
+            )
+            if armed != isArmed {
+                isArmed = armed
+                indicator.setArmed(armed, animated: true)
+                if armed {
+                    // 首次越过阈值立即触发一次中等强度震动。
+                    impact.impactOccurred()
+                } else {
+                    // 退回阈值内后重新准备触觉，允许再次越界时再次震动。
+                    impact.prepare()
+                }
+            }
+            // 指示条跟手使用宿主坐标；策略判断仍使用 window 坐标。
+            let hostTranslation = recognizer.translation(in: hostView)
+            indicator.update(
+                translation: CGSize(width: hostTranslation.x, height: hostTranslation.y),
+                in: hostView
+            )
+        }
+
+        private func endPull(_ recognizer: UIPanGestureRecognizer, cancelled: Bool) {
+            let wasTracking = isTrackingPull
+            isTrackingPull = false
+            isArmed = false
+            if !cancelled, wasTracking, active, let window,
+               let hostView = hostingRootView(), hostView.window != nil,
+               indicator != nil, indicatorHost === hostView, indicator?.superview === hostView {
+                let policyTranslation = recognizer.translation(in: window)
+                let armed = ReaderPullDownBookmarkPolicy.shouldToggle(
+                    translation: CGSize(width: policyTranslation.x, height: policyTranslation.y)
+                )
+                // 松手位移可能与最后一次 changed 回调略有差异，收尾前同步一次高亮与文案。
+                indicator?.setArmed(armed, animated: false)
+                if armed {
+                    // 松手达标：成功通知 + 切换书签，不再重复中等强度震动。
+                    notification.notificationOccurred(.success)
+                    onToggle?()
+                }
+            }
+            if cancelled {
+                // 取消时未执行切换，收回前还原文案与高亮，避免短暂显示「松手添加/移除」。
+                indicator?.setArmed(false, animated: false)
+            }
+            finishIndicator()
+        }
+
+        private func finishIndicator() {
+            guard let indicator, let host = indicatorHost, indicator.superview === host else {
+                teardownIndicator()
+                return
+            }
+            // 指示条从未显现（例如轻点或仅极小位移）时直接清理，避免无意义的收尾动画。
+            if indicator.isHidden || indicator.alpha <= 0.01 {
+                teardownIndicator()
+                return
+            }
+            animationToken += 1
+            let token = animationToken
+            indicator.retract { [weak self, weak indicator] in
+                guard let self, let indicator, self.indicator === indicator, self.animationToken == token else { return }
+                indicator.removeFromSuperview()
+                self.indicator = nil
+                self.indicatorHost = nil
+            }
+        }
+
+        private func teardownIndicator() {
+            animationToken += 1
+            isTrackingPull = false
+            isArmed = false
+            if let indicator {
+                indicator.cancelAnimations()
+                indicator.removeFromSuperview()
+            }
+            indicator = nil
+            indicatorHost = nil
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
@@ -1127,13 +1497,23 @@ private struct ReaderPullDownPan: UIViewRepresentable {
             false
         }
 
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            other.name == TXTReaderViewController.nativeCurlPanGestureName
+        }
+
         @objc private func handle(_ recognizer: UIPanGestureRecognizer) {
-            guard recognizer.state == .ended, let window else { return }
-            let delta = recognizer.translation(in: window)
-            let size = CGSize(width: delta.x, height: delta.y)
-            if ReaderPullDownBookmarkPolicy.shouldToggle(translation: size) {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                onToggle?()
+            switch recognizer.state {
+            case .began:
+                beginPull()
+            case .changed:
+                updatePull(recognizer)
+            case .ended:
+                endPull(recognizer, cancelled: false)
+            case .cancelled, .failed:
+                endPull(recognizer, cancelled: true)
+            default:
+                break
             }
         }
     }
@@ -1145,6 +1525,7 @@ private struct ReaderStatusOverlay: View {
     let progression: Double
     let textColor: Color
     let horizontalPadding: CGFloat
+    let sectionPage: String?
     let showHeader: Bool
     let showFooter: Bool
 
@@ -1218,6 +1599,13 @@ private struct ReaderStatusOverlay: View {
                     .labelStyle(.titleAndIcon)
             }
             Spacer(minLength: 0)
+            if let sectionPage {
+                Text(sectionPage)
+                    .font(.caption2)
+                    .monospacedDigit()
+                    .accessibilityLabel("本节页码 " + sectionPage)
+                Text("·").accessibilityHidden(true)
+            }
             Text(progressText)
                 .font(.caption2)
                 .monospacedDigit()
@@ -1651,7 +2039,9 @@ private struct ReaderExitPan: UIViewRepresentable {
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-            other is UISwipeGestureRecognizer || (other.view is UIScrollView && other is UIPanGestureRecognizer)
+            other is UISwipeGestureRecognizer
+                || (other.view is UIScrollView && other is UIPanGestureRecognizer)
+                || other.name == TXTReaderViewController.nativeCurlPanGestureName
         }
 
         @objc private func handle() {

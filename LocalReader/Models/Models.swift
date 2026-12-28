@@ -297,6 +297,8 @@ struct BookCollection: Identifiable, Hashable, Codable {
 }
 
 struct TOCEntry: Identifiable, Hashable {
+    // Cache the chapter boundary for slider previews without decoding JSON on every drag.
+    var epubProgression: Double? = nil
     let id: String
     let title: String
     let depth: Int
