@@ -713,9 +713,13 @@ final class EPUBTypographyTests: XCTestCase {
         _ html: String,
         width: CGFloat = 390,
         height: CGFloat = 800,
+        noteProbe: NoteProbe? = nil,
         scripts: [String] = [EPUBReaderScript.publisherLayout, EPUBReaderScript.artwork(variants: [])]
     ) async throws -> WKWebView {
         let config = WKWebViewConfiguration()
+        if let noteProbe {
+            config.userContentController.add(noteProbe, name: EPUBReaderScript.messageHandlerName)
+        }
         for script in scripts {
             config.userContentController.addUserScript(WKUserScript(
                 source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
@@ -1185,6 +1189,54 @@ final class EPUBTypographyTests: XCTestCase {
         let borderedFlagged = try await borderedWeb.evaluateJavaScript(
             "document.body.hasAttribute('data-lr-art')")
         XCTAssertEqual(borderedFlagged as? Bool, false)
+    }
+
+    @MainActor
+    func testMixedPageKeepsTextIllustrationAndFootnoteInOriginalAndPureLayouts() async throws {
+        let plate = pngDataURI(width: 360, height: 480)
+        let marker = pngDataURI(width: 16, height: 16, color: .systemBlue)
+        let html = """
+        <!doctype html><html lang="zh"><head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body { margin: 0 } #paragraph { font-size: 17px }</style>
+        </head><body>
+        <p id="paragraph">正文仍然可以阅读。<a role="doc-noteref" href="#fn1"><img src="\(marker)" alt="注"></a></p>
+        <figure><img id="plate" src="\(plate)" alt="插图"><figcaption>图注保留</figcaption></figure>
+        <aside role="doc-footnote" id="fn1">随文脚注</aside>
+        </body></html>
+        """
+        for pure in [false, true] {
+            let original = EPUBTypography(inheriting: ReaderPreferences()).selecting(.original)
+                .editingPreservingPreset {
+                    $0.pureLayout = pure
+                    if pure { $0.fontSize = 22 }
+                }
+            var scripts = [EPUBReaderScript.publisherLayout, EPUBReaderScript.artwork(variants: [])]
+            if pure {
+                scripts.append(try XCTUnwrap(EPUBProseStyle.pureLayoutScript(
+                    typography: original, fixed: false, customFont: nil
+                )))
+            }
+            scripts.append(EPUBReaderScript.makeUserScript(initialConversion: .none))
+            let probe = NoteProbe()
+            let web = try await loadTestPage(html, noteProbe: probe, scripts: scripts)
+            let expected = ["false", "正文仍然可以阅读。", pure ? "22px" : "17px", "图注保留", "true", "true"]
+            let result = try await waitForJavaScript(web, """
+            (() => {
+              const p = document.querySelector('#paragraph');
+              const visible = img => img.naturalWidth > 0 && img.getBoundingClientRect().height > 0 &&
+                getComputedStyle(img).visibility === 'visible';
+              return [String(document.body.hasAttribute('data-lr-art')), p.innerText.trim(),
+                getComputedStyle(p).fontSize, document.querySelector('figcaption').innerText.trim(),
+                String(visible(document.querySelector('#plate'))), String(visible(p.querySelector('a img')))];
+            })()
+            """) { $0 == expected }
+            XCTAssertEqual(result, expected, "pureLayout = \(pure)")
+            _ = try await web.evaluateJavaScript("document.querySelector('#paragraph a img').click(); true")
+            await fulfillment(of: [probe.opened], timeout: 5)
+            withExtendedLifetime(web) {}
+            XCTAssertEqual(probe.note?["text"] as? String, "随文脚注", "pureLayout = \(pure)")
+        }
     }
 
     @MainActor
