@@ -30,6 +30,11 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - path: LocalReader
+        excludes:
+          - Readers/EPUB/EPUBWebScripts
+      - path: LocalReader/Readers/EPUB/EPUBWebScripts
+        type: folder
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.localreader.ios

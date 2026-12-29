@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		7C296AE9F1629CCBA50CB814 /* EPUBWebScripts in Resources */ = {isa = PBXBuildFile; fileRef = 8D5F992E3D31A6D33812BA29 /* EPUBWebScripts */; };
 		05A0BEF47021BA3C1A05AEC4 /* EPUBReaderScript.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CF7C8319E8F393E0B9A077A /* EPUBReaderScript.swift */; };
 		06E5A0BD0A31B4B2D77D769A /* AppEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79434F557FAF424A72A0E14E /* AppEnvironment.swift */; };
 		08A834D2A0AAB16DEBC1E075 /* ReaderCommandCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D3BE64C45DCBE87F625EC61 /* ReaderCommandCenter.swift */; };
@@ -137,6 +138,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		8D5F992E3D31A6D33812BA29 /* EPUBWebScripts */ = {isa = PBXFileReference; lastKnownFileType = folder; path = EPUBWebScripts; sourceTree = "<group>"; };
 		0071A2E6B3296782B67D9CE7 /* GRDB.swift */ = {isa = PBXFileReference; lastKnownFileType = folder; name = GRDB.swift; path = Vendor/GRDB.swift; sourceTree = SOURCE_ROOT; };
 		07AD51C734AB51CA75DA5CFC /* TXTAppendFilesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXTAppendFilesTests.swift; sourceTree = "<group>"; };
 		0A8CF9231A853E6681FAE5D0 /* LibraryStorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryStorageTests.swift; sourceTree = "<group>"; };
@@ -272,6 +274,7 @@
 				C02C444A33001317DFEF9F3C /* EPUBOverlayViews.swift */,
 				BC6202F624929179EC72A179 /* EPUBProseStyle.swift */,
 				9CF7C8319E8F393E0B9A077A /* EPUBReaderScript.swift */,
+				8D5F992E3D31A6D33812BA29 /* EPUBWebScripts */,
 				4A5EC47004333348507D6B98 /* EPUBReaderView.swift */,
 				4938B0172315059585E6C194 /* EPUBTypography.swift */,
 				85F6A19C6E50CE14AB9B8A20 /* EPUBTypographyControls.swift */,
@@ -648,6 +651,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				56CD1B136A8F743FBBBF51E1 /* Assets.xcassets in Resources */,
+				7C296AE9F1629CCBA50CB814 /* EPUBWebScripts in Resources */,
 				1030A5306C0858E0B4345DB7 /* LegalNotices.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
