@@ -45,6 +45,7 @@ CASES = {
     "hidden_sibling": f'<main><img id="hero" src="{IMAGE}"></main>' + HIDDEN,
     "two_images": f'<img src="{IMAGE}"><img src="{IMAGE}">',
     "image_caption": f'<figure><img src="{IMAGE}"><figcaption>说明</figcaption></figure>',
+    "late_link": NESTED,
     "simple": PLATE,
     "nested": NESTED,
     "hidden": NESTED + HIDDEN,
@@ -70,6 +71,8 @@ def check(page, scripts, theme, case):
     # script itself so publisher-script safety guards see only the test fixture.
     css = "" if case == "late" else CSS
     late = f'<style>{CSS}</style>' if case == "late" else ""
+    if case == "late_link":
+        late = '<a href="#next" style="display:block;width:40px;height:40px"></a>'
     html = f"""<!doctype html><html lang="zh" style="{THEMES[theme]}">
         <head><meta charset="utf-8"><style>body{{margin:0}}{css}</style></head>
         <body>{CASES[case]}<script>document.currentScript.remove();

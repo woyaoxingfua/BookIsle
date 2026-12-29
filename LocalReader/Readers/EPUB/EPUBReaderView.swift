@@ -888,28 +888,12 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                 injectionTime: .atDocumentEnd, forMainFrameOnly: true
             ))
         }
-        if let prose = EPUBProseStyle.script(
+        if let layout = EPUBProseStyle.layoutScript(
             typography: center.epubTypography, fixed: isFixedLayout,
             customFont: customFontFamilyNameForCurrentSelection()
         ) {
             userContentController.addUserScript(WKUserScript(
-                source: prose, injectionTime: .atDocumentEnd, forMainFrameOnly: true
-            ))
-        }
-        if let fontOverride = EPUBProseStyle.fontOverrideScript(
-            typography: center.epubTypography, fixed: isFixedLayout,
-            customFont: customFontFamilyNameForCurrentSelection()
-        ) {
-            userContentController.addUserScript(WKUserScript(
-                source: fontOverride, injectionTime: .atDocumentEnd, forMainFrameOnly: true
-            ))
-        }
-        if let pureLayout = EPUBProseStyle.pureLayoutScript(
-            typography: center.epubTypography, fixed: isFixedLayout,
-            customFont: customFontFamilyNameForCurrentSelection()
-        ) {
-            userContentController.addUserScript(WKUserScript(
-                source: pureLayout, injectionTime: .atDocumentEnd, forMainFrameOnly: true
+                source: layout, injectionTime: .atDocumentEnd, forMainFrameOnly: true
             ))
         }
         let script = WKUserScript(

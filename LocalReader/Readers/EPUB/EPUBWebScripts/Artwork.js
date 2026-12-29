@@ -115,6 +115,10 @@ window.__lrArtworkFill = __LR_FILL__;
     plate.onload = () => {
       if (!plate.naturalWidth || !bgHost.isConnected || body.hasAttribute('data-lr-art') ||
           !isBlank(body.innerText)) return;
+      // Recheck after decoding: newly visible links, captions or a changed
+      // publisher background must not disappear under a stale classification.
+      const current = analyzer.standaloneBackground(body);
+      if (!current || current.host !== bgHost || current.url !== candidate.url) return;
       if (!specified && Math.max(plate.naturalWidth, plate.naturalHeight) < 300) return;
       if (!document.head.contains(style)) document.head.appendChild(style);
       body.setAttribute('data-lr-art', 'background');

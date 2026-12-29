@@ -5,7 +5,7 @@ import Foundation
 /// presets target ordinary prose in the current reflowable resource only.
 enum EPUBProseStyle {
     /// 单行选择器，避免多行字面量与 WebKit 对 XML 命名空间选择器的解析差异。
-    private static let excludedProseSelector = #"pre, code, kbd, samp, table, figure, figcaption, img, svg, math, aside, blockquote, nav, header, footer, address, ol, ul, dl, [role~="doc-footnote"], [role~="doc-endnote"], [role~="doc-endnotes"], [role~="doc-noteref"], [class*="title" i], [class*="caption" i], [class*="note" i], [class*="poem" i], [class*="poetry" i], [class*="stanza" i], [class*="verse" i], [class*="center" i], [class*="epigraph" i], [class*="code" i], [class*="歌词"], [class*="诗"], [style*="writing-mode" i], [style*="white-space" i], [style*="text-align" i], [align], [*|type~="verse"], [*|type~="poem"], [*|type~="footnote"], [*|type~="endnote"], [data-lr-special], [class*="duokan-image"], [class*="biaoti" i], [class*="chatu" i], [class*="shici" i], [class*="yinwen" i], [class*="subtitle" i], [class*="dedication" i], [class*="author" i], [class*="quote" i], [class*="标题"], [class*="引文"], [class*="题记"], [class*="作者"], [class*="图注"]"#
+    private static let excludedProseSelector = #"[role~="heading"], [role~="doc-subtitle"], [role~="caption"], [role~="img"], [data-lr-display-text], pre, code, kbd, samp, table, figure, figcaption, img, svg, math, aside, blockquote, nav, header, footer, address, ol, ul, dl, [role~="doc-footnote"], [role~="doc-endnote"], [role~="doc-endnotes"], [role~="doc-noteref"], [class*="title" i], [class*="caption" i], [class*="note" i], [class*="poem" i], [class*="poetry" i], [class*="stanza" i], [class*="verse" i], [class*="center" i], [class*="epigraph" i], [class*="code" i], [class*="歌词"], [class*="诗"], [style*="writing-mode" i], [style*="white-space" i], [style*="text-align" i], [align], [*|type~="verse"], [*|type~="poem"], [*|type~="footnote"], [*|type~="endnote"], [data-lr-special], [class*="duokan-image"], [class*="biaoti" i], [class*="chatu" i], [class*="shici" i], [class*="yinwen" i], [class*="subtitle" i], [class*="dedication" i], [class*="author" i], [class*="quote" i], [class*="标题"], [class*="引文"], [class*="题记"], [class*="作者"], [class*="图注"]"#
 
     private static func jsonLiteral(_ value: String) -> String? {
         guard let data = try? JSONEncoder().encode(value) else { return nil }
@@ -24,39 +24,79 @@ enum EPUBProseStyle {
         return family
     }
 
-    /// 给叶级正文 `<div>` 打标，兼容以 `<div>` 承载正文的网文/老式 EPUB。
-    private static func leafProseDivMarker() -> String {
-        guard let literal = jsonLiteral(excludedProseSelector) else { return "" }
+    // :is() keeps valid note selectors when the reader rejects XML namespaces.
+    private static let mediaChildren = pureMedia + ", br"
+    private static let pureMedia = #"img:not(:is(a.duokan-footnote img, a[role~="doc-noteref"] img, a[*|type~="noteref"] img)), svg, code, audio, video, math, picture"#
+    private static let proseSelector = """
+    body:not([data-lr-art]) p:not(:is(\(excludedProseSelector))):not(:is(\(excludedProseSelector)) p):not(:has(\(mediaChildren))),
+    body:not([data-lr-art]) div[data-lr-prose-div]
+    """
+
+    private enum Style: String {
+        case prose = "Prose"
+        case fontOverride = "FontOverride"
+        case pureLayout = "PureLayout"
+    }
+
+    /// Use one injection lifecycle for reflowable text. Each layer retains its own style handle.
+    private static func styleScript(_ kind: Style, css: String) -> String? {
+        guard let literal = jsonLiteral(css),
+              let excluded = jsonLiteral(excludedProseSelector),
+              let media = jsonLiteral(kind == .pureLayout ? pureMedia : mediaChildren) else { return nil }
+        let pure = kind == .pureLayout
         return #"""
-        const markProseDivs = () => {
-          const body = document.body;
-          if (!body || body.hasAttribute('data-lr-art')) return;
-          const excludedProse = \#(literal);
-          const fallbackExcluded = excludedProse.split(',').filter(s => !s.includes('[*|')).join(',');
-          const blockChildren = 'p,div,h1,h2,h3,h4,h5,h6,ul,ol,li,dl,table,blockquote,pre,hr,figure,section,article,aside,nav,header,footer,main,form,details';
-          const mediaChildren = 'img:not(a.duokan-footnote img, a[role~="doc-noteref"] img, a[*|type~="noteref"] img), svg, br, code, audio, video, math, picture';
-          const blank = /[\s\u00a0\u200b-\u200d\ufeff\u3000]+/g;
-          for (const div of Array.from(body.querySelectorAll('div'))) {
-            try {
-              if (div.closest('[data-lr-opening], a, button')) continue;
-              let excludedMatch = false;
-              try {
-                excludedMatch = div.matches(excludedProse) || !!div.closest(excludedProse);
-              } catch (_) {
-                try {
-                  excludedMatch = div.matches(fallbackExcluded) || !!div.closest(fallbackExcluded);
-                } catch (_) {}
-              }
-              if (excludedMatch) continue;
-              if (div.querySelector(blockChildren)) continue;
-              if (div.querySelector(mediaChildren)) continue;
-              if (!(div.textContent || '').replace(blank, '')) continue;
-              div.setAttribute('data-lr-prose-div', '');
-            } catch (_) {}
-          }
-        };
-        markProseDivs();
+        (function apply\#(kind.rawValue)() {
+            const body = document.body;
+            if (!document.head || !body || body.hasAttribute('data-lr-art') || window.__lr\#(kind.rawValue)Style) return;
+            const pure = \#(pure ? "true" : "false");
+            if (document.readyState !== 'complete' &&
+                ((pure && !/[^\s\u200b-\u200d\ufeff]/.test(body.innerText || '')) ||
+                 Array.from(document.querySelectorAll('link[rel~="stylesheet" i]')).some(l => !l.sheet && !l.disabled))) {
+                window.addEventListener('load', apply\#(kind.rawValue), {once:true});
+                return;
+            }
+            for (const viewport of document.querySelectorAll('meta[name="viewport" i]')) {
+                if (/(?:width|height)\s*=\s*[0-9]/i.test(viewport.content || '')) return;
+            }
+            if (getComputedStyle(body).writingMode !== 'horizontal-tb') return;
+            window.__lrPageAnalyzer?.markDisplayText(body);
+            if (pure) {
+                // Do not erase an undecoded standalone plate while artwork waits for onload.
+                if (window.__lrPageAnalyzer?.standaloneBackground(body)) return;
+                window.__lrPageAnalyzer?.markContentBackgrounds(body);
+            }
+
+            // Probe selectors once per document, not once for every div in a long chapter.
+            let excluded = \#(excluded);
+            let media = \#(media);
+            try { body.matches(excluded); }
+            catch (_) { excluded = excluded.split(',').filter(s => !s.includes('[*|')).join(','); }
+            try { body.matches(media); }
+            catch (_) { media = media.replace(', a[*|type~="noteref"] img', ''); }
+            const blocks = 'p,div,h1,h2,h3,h4,h5,h6,ul,ol,li,dl,table,blockquote,pre,hr,figure,section,article,aside,nav,header,footer,main,form,details';
+            for (const div of body.querySelectorAll('div')) {
+                if (div.closest('[data-lr-opening], a, button') || div.closest(excluded)) continue;
+                if (div.querySelector(blocks) || div.querySelector(media)) continue;
+                if (/[^\s\u200b-\u200d\ufeff]/.test(div.textContent || '')) div.setAttribute('data-lr-prose-div', '');
+            }
+            const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
+            style.textContent = \#(literal);
+            document.head.appendChild(style);
+            window.__lr\#(kind.rawValue)Style = style;
+        })();
         """#
+    }
+
+    /// Select one owner for text metrics before injecting into a spread.
+    static func layoutScript(typography: EPUBTypography?, fixed: Bool, customFont: String?) -> String? {
+        guard !fixed, let typography else { return nil }
+        if typography.pureLayout {
+            return pureLayoutScript(typography: typography, fixed: fixed, customFont: customFont)
+        }
+        if typography.preset == .original {
+            return fontOverrideScript(typography: typography, fixed: fixed, customFont: customFont)
+        }
+        return script(typography: typography, fixed: fixed, customFont: customFont)
     }
 
     static func script(
@@ -68,10 +108,8 @@ enum EPUBProseStyle {
 
         let family = resolvedFontFamily(typography: typography, customFont: customFont)
 
-        let excluded = excludedProseSelector
         let css = """
-        body p:not(:is(\(excluded))):not(:is(\(excluded)) p):not(:has(img:not(a.duokan-footnote img, a[role~="doc-noteref"] img, a[*|type~="noteref"] img), svg, br, code, audio, video, math, picture)),
-        body div[data-lr-prose-div] {
+        \(proseSelector) {
             font-family: \(family) !important;
             font-size: \(typography.fontSize)px !important;
             line-height: \(typography.lineHeight) !important;
@@ -90,37 +128,17 @@ enum EPUBProseStyle {
             orphans: 2;
             widows: 2;
         }
-        body [data-lr-opening] + :is(h1,h2,h3,h4,h5,h6) + p:not([class],[style]) {
+        body:not([data-lr-art]) [data-lr-opening] + :is(h1,h2,h3,h4,h5,h6) + p:not([class],[style]) {
             padding-block-start: .5em;
         }
-        body :is(h1,h2,h3,h4,h5,h6):has(+ p):not(:is(\(excluded)) *),
-        body :is(h1,h2,h3,h4,h5,h6):has(+ div[data-lr-prose-div]):not(:is(\(excluded)) *) {
+        body:not([data-lr-art]) :is(h1,h2,h3,h4,h5,h6):has(+ p):not(:is(\(excludedProseSelector)) *),
+        body:not([data-lr-art]) :is(h1,h2,h3,h4,h5,h6):has(+ div[data-lr-prose-div]):not(:is(\(excludedProseSelector)) *) {
             break-after: avoid;
             -webkit-column-break-after: avoid;
         }
         """
 
-        guard let literal = jsonLiteral(css) else { return nil }
-        return """
-        (function applyProse() {
-            if (!document.head || !document.body || window.__lrProseStyle) return;
-            if (document.readyState !== 'complete' &&
-                Array.from(document.querySelectorAll('link[rel~="stylesheet" i]')).some(l => !l.sheet && !l.disabled)) {
-                window.addEventListener('load', applyProse, {once:true});
-                return;
-            }
-            const viewports = document.querySelectorAll('meta[name="viewport" i]');
-            for (const viewport of viewports) {
-                if (/(?:width|height)\\s*=\\s*[0-9]/i.test(viewport.content || '')) return;
-            }
-            if (getComputedStyle(document.body).writingMode !== 'horizontal-tb') return;
-            const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
-            style.textContent = \(literal);
-            document.head.appendChild(style);
-            \(leafProseDivMarker())
-            window.__lrProseStyle = style;
-        })();
-        """
+        return styleScript(.prose, css: css)
     }
 
     /// 原书模式下仅覆盖正文字体：保留原书的字号、行高、段距、缩进与对齐。
@@ -133,35 +151,13 @@ enum EPUBProseStyle {
               typography.overridePublisherFont, !typography.pureLayout else { return nil }
 
         let family = resolvedFontFamily(typography: typography, customFont: customFont)
-        let excluded = excludedProseSelector
         let css = """
-        body:not([data-lr-art]) p:not(:is(\(excluded))):not(:is(\(excluded)) p):not(:has(img:not(a.duokan-footnote img, a[role~="doc-noteref"] img, a[*|type~="noteref"] img), svg, br, code, audio, video, math, picture)),
-        body:not([data-lr-art]) div[data-lr-prose-div] {
+        \(proseSelector) {
             font-family: \(family) !important;
         }
         """
 
-        guard let literal = jsonLiteral(css) else { return nil }
-        return """
-        (function applyFontOverride() {
-            if (!document.head || !document.body || window.__lrFontOverrideStyle) return;
-            if (document.readyState !== 'complete' &&
-                Array.from(document.querySelectorAll('link[rel~="stylesheet" i]')).some(l => !l.sheet && !l.disabled)) {
-                window.addEventListener('load', applyFontOverride, {once:true});
-                return;
-            }
-            const viewports = document.querySelectorAll('meta[name="viewport" i]');
-            for (const viewport of viewports) {
-                if (/(?:width|height)\\s*=\\s*[0-9]/i.test(viewport.content || '')) return;
-            }
-            if (getComputedStyle(document.body).writingMode !== 'horizontal-tb') return;
-            \(leafProseDivMarker())
-            const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
-            style.textContent = \(literal);
-            document.head.appendChild(style);
-            window.__lrFontOverrideStyle = style;
-        })();
-        """
+        return styleScript(.fontOverride, css: css)
     }
 
     /// 纯净排版：剥离原书定位、背景、强制字色与负边距，保留正文和插图。
@@ -201,9 +197,16 @@ enum EPUBProseStyle {
             """
         }
 
+        let pureParagraph = """
+        p:not(:where([role~="heading"],[role~="doc-subtitle"],[role~="caption"],[data-lr-display-text],figure *,aside *,table *,nav *,[role~="doc-footnote"] *)):not(:has(\(pureMedia)))
+        """
         let css = """
         body:not([data-lr-art]) {
             background-image: none !important;
+        }
+        body:not([data-lr-art]) *:not([data-lr-content-bg]):not([data-lr-controls]):not([data-lr-controls] *):not([data-lr-notes]):not([data-lr-notes] *) {
+            background-image: none !important;
+            min-height: 0 !important;
         }
         body:not([data-lr-art]) *:not([data-lr-controls]):not([data-lr-controls] *):not([data-lr-notes]):not([data-lr-notes] *) {
             position: static !important;
@@ -215,12 +218,10 @@ enum EPUBProseStyle {
             float: none !important;
             clear: none !important;
             transform: none !important;
-            background-image: none !important;
             background-color: transparent !important;
             box-shadow: none !important;
             text-shadow: none !important;
             max-width: 100% !important;
-            min-height: 0 !important;
         }
         body:not([data-lr-art]) *:not(a):not(a *):not([data-lr-controls] *):not([data-lr-notes] *) {
             color: inherit !important;
@@ -229,7 +230,7 @@ enum EPUBProseStyle {
             margin-left: 0 !important;
             margin-right: 0 !important;
         }
-        body:not([data-lr-art]) p,
+        body:not([data-lr-art]) \(pureParagraph),
         body:not([data-lr-art]) div[data-lr-prose-div] {
             margin-block-start: 0 !important;
             margin-block-end: 0 !important;
@@ -246,7 +247,7 @@ enum EPUBProseStyle {
             break-after: avoid;
             -webkit-column-break-after: avoid;
         }
-        body:not([data-lr-art]) :is(p, div[data-lr-prose-div]) {
+        body:not([data-lr-art]) :is(\(pureParagraph), div[data-lr-prose-div]) {
             \(bodyRule)
         }
         body:not([data-lr-art]) :is(img, svg, picture):not(a.duokan-footnote img, a[role~="doc-noteref"] img, a[*|type~="noteref"] img) {
@@ -275,26 +276,6 @@ enum EPUBProseStyle {
         }
         """
 
-        guard let literal = jsonLiteral(css) else { return nil }
-        return """
-        (function applyPureLayout() {
-            if (!document.head || !document.body || window.__lrPureLayoutStyle) return;
-            if (document.readyState !== 'complete' &&
-                Array.from(document.querySelectorAll('link[rel~="stylesheet" i]')).some(l => !l.sheet && !l.disabled)) {
-                window.addEventListener('load', applyPureLayout, {once:true});
-                return;
-            }
-            const viewports = document.querySelectorAll('meta[name="viewport" i]');
-            for (const viewport of viewports) {
-                if (/(?:width|height)\\s*=\\s*[0-9]/i.test(viewport.content || '')) return;
-            }
-            if (getComputedStyle(document.body).writingMode !== 'horizontal-tb') return;
-            \(leafProseDivMarker())
-            const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
-            style.textContent = \(literal);
-            document.head.appendChild(style);
-            window.__lrPureLayoutStyle = style;
-        })();
-        """
+        return styleScript(.pureLayout, css: css)
     }
 }

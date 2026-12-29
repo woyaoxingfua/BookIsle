@@ -1240,6 +1240,157 @@ final class EPUBTypographyTests: XCTestCase {
     }
 
     @MainActor
+    private func backgroundPageScripts(pure: Bool) throws -> [String] {
+        var scripts = [EPUBReaderScript.publisherLayout, EPUBReaderScript.artwork(variants: [])]
+        if pure {
+            let typography = EPUBTypography(inheriting: ReaderPreferences()).selecting(.original)
+                .editingPreservingPreset { $0.pureLayout = true }
+            scripts.append(try XCTUnwrap(EPUBProseStyle.pureLayoutScript(
+                typography: typography, fixed: false, customFont: nil
+            )))
+        }
+        scripts.append(EPUBReaderScript.makeUserScript(initialConversion: .none))
+        return scripts
+    }
+
+    @MainActor
+    func testNestedBackgroundWithHiddenImageAndLatePureLayoutStyle() async throws {
+        let image = pngDataURI(width: 400, height: 600)
+        let icon = pngDataURI(width: 16, height: 16)
+        let css = "#plate { min-height: 100vh; background: url('\(image)') center / contain no-repeat; }"
+        for (pure, delayed) in [(false, false), (true, false), (true, true)] {
+            var scripts = try backgroundPageScripts(pure: pure)
+            // Simulate publisher CSS becoming available after all document-end scripts, before load.
+            if delayed {
+                scripts.append("""
+                (() => {
+                  const style = document.createElement('style');
+                  style.textContent = "\(css)";
+                  document.head.appendChild(style);
+                })()
+                """)
+            }
+            let web = try await loadTestPage("""
+            <!doctype html><html lang="zh"><head>
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>body { margin: 0 } \(delayed ? "" : css)</style></head>
+            <body><main><section><div id="plate"></div></section>
+              <div style="display:none"><img src="\(icon)" alt="占位"></div>
+            </main></body></html>
+            """, scripts: scripts)
+            let expected = ["background", "1", "400", "true"]
+            let state = try await waitForJavaScript(web, """
+            (() => {
+              const frames = document.querySelectorAll('body > img[data-lr-frame]');
+              const frame = frames[0];
+              return [document.body.dataset.lrArt || '-', String(frames.length),
+                String(frame?.naturalWidth || 0), String(!!frame && frame.getBoundingClientRect().height > 0)];
+            })()
+            """) { $0 == expected }
+            XCTAssertEqual(state, expected, "pure = \(pure), delayed = \(delayed)")
+        }
+    }
+
+    @MainActor
+    func testBackgroundWithLinkCaptionOrMultipleLayersKeepsPublisherContent() async throws {
+        let image = pngDataURI(width: 400, height: 600)
+        let layer = pngDataURI(width: 320, height: 480, color: .systemBlue)
+        let cases = [
+            ("link", ##"<a href="#next" aria-label="下一章" style="display:block;width:32px;height:32px"></a>"##, ""),
+            ("caption", "<figcaption>本页图注</figcaption>", ""),
+            ("layers", "", ", url('\(layer)')")
+        ]
+        for (name, content, extraLayer) in cases {
+            let web = try await loadTestPage("""
+            <!doctype html><html lang="zh"><head>
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>#plate { min-height: 480px; background-image: url('\(image)')\(extraLayer);
+              background-repeat: no-repeat; background-size: contain; }</style></head>
+            <body><figure id="plate">\(content)</figure></body></html>
+            """, scripts: try backgroundPageScripts(pure: false))
+            // An unattached WKWebView can suspend animation frames. Decode the
+            // same image and yield an event turn before checking for takeover.
+            let decoded = try await web.callAsyncJavaScript("""
+                const probe = new Image();
+                probe.src = src;
+                await probe.decode();
+                await new Promise(resolve => setTimeout(resolve, 0));
+                return probe.naturalWidth;
+                """, arguments: ["src": image], in: nil, contentWorld: .page)
+            XCTAssertEqual(decoded as? Int, 400)
+            let result = try await web.evaluateJavaScript("""
+            (() => {
+              const plate = document.querySelector('#plate');
+              const child = plate.firstElementChild;
+              return !document.body.hasAttribute('data-lr-art') && !document.querySelector('[data-lr-frame]') &&
+                getComputedStyle(plate).backgroundImage !== 'none' &&
+                (child || plate).getBoundingClientRect().height > 0;
+            })()
+            """)
+            XCTAssertEqual(result as? Bool, true, name)
+        }
+    }
+
+    @MainActor
+    func testPureLayoutPreservesMixedPageContentBackgroundButRemovesDecorations() async throws {
+        let image = pngDataURI(width: 360, height: 160)
+        let tile = pngDataURI(width: 8, height: 8, color: .systemBlue)
+        let web = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>
+          body { margin: 0 }
+          div { min-height: 160px; background: url('\(image)') center / contain no-repeat; }
+          #content { position:absolute; top:0; z-index:5 }
+          #broken { font-size:9px }
+          #texture { background: url('\(tile)') repeat; }
+        </style></head><body>
+          <p id="broken">正文中的插图<br>应当保留。</p>
+          <div id="content" role="img" aria-label="正文插图"></div>
+          <div id="texture"></div><div id="ornament" aria-hidden="true"></div>
+        </body></html>
+        """, scripts: try backgroundPageScripts(pure: true))
+        let expected = ["false", "true", "true", "none", "none", "static", "19px"]
+        let state = try await waitForJavaScript(web, """
+        (() => {
+          const bg = id => getComputedStyle(document.getElementById(id)).backgroundImage;
+          return [String(document.body.hasAttribute('data-lr-art')), String(bg('content') !== 'none'),
+            String(document.getElementById('content').getBoundingClientRect().height >= 160),
+            bg('texture'), bg('ornament'), getComputedStyle(document.querySelector('#content')).position,
+            getComputedStyle(document.querySelector('#broken')).fontSize];
+        })()
+        """) { $0 == expected }
+        XCTAssertEqual(state, expected)
+    }
+
+
+    @MainActor
+    func testDisplayTextCuesPreserveAnonymousTitlesWithoutExcludingShortProse() async throws {
+        let html = """
+        <!doctype html><html lang="zh"><head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body { font-size: 16px } .x7 { font-size: 26px; text-align: center; }
+        [role="heading"] { font-size: 23px } .x8 { font-size: 13px }</style></head>
+        <body><div class="x7">章首</div><p role="heading">小标题</p><p class="x8">短句。</p></body></html>
+        """
+        for pure in [false, true] {
+            let typography = EPUBTypography(inheriting: ReaderPreferences()).selecting(.comfort)
+                .editingPreservingPreset { $0.pureLayout = pure }
+            var scripts = [EPUBReaderScript.publisherLayout, EPUBReaderScript.artwork(variants: [])]
+            let layout = try XCTUnwrap(EPUBProseStyle.layoutScript(
+                typography: typography, fixed: false, customFont: nil))
+            XCTAssertTrue(layout.contains(pure ? "applyPureLayout" : "applyProse"))
+            XCTAssertNil(EPUBProseStyle.layoutScript(typography: typography, fixed: true, customFont: nil))
+            scripts.append(layout)
+            let web = try await loadTestPage(html, scripts: scripts)
+            let sizes = try await web.evaluateJavaScript("""
+            Array.from(document.body.children, el => getComputedStyle(el).fontSize).slice(0, 3)
+            """)
+            XCTAssertEqual(sizes as? [String], ["26px", "23px", "20px"])
+        }
+    }
+
+    @MainActor
     func testPureLayoutStripsPublisherDecorationAndKeepsArtwork() async throws {
         let image = pngDataURI(width: 400, height: 200)
         let decoration = pngDataURI(width: 60, height: 60, color: .systemBlue)
