@@ -25,7 +25,7 @@ enum EPUBReaderScript {
             .replacingOccurrences(of: "/*__LR_RUNTIME__*/", with: runtime)
     }
 
-    private static let artworkTemplate = load("Artwork")
+    private static let artworkTemplate = load("PageAnalyzer") + "\n" + load("Artwork")
     private static let bridgeTemplate = load("ReaderBridge")
 
     /// Load only bundled scripts. Insert variable-length payloads last so text
