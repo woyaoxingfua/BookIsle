@@ -1693,6 +1693,217 @@ final class EPUBTypographyTests: XCTestCase {
         XCTAssertEqual(empty.itemCount, 1)
         XCTAssertEqual(empty.currentIndex, 0)
     }
+
+    @MainActor
+    func testStyleEngineHotSwapAndRevertInWKWebView() async throws {
+        let image = pngDataURI(width: 200, height: 120)
+        let web = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>
+        body { margin: 0; font: 15px/1.4 serif; }
+        p { margin: 0 }
+        #content { width: 200px; height: 120px; background: url("\(image)") center / contain no-repeat; }
+        figcaption { font-size: 12px; }
+        .poem p { text-align: center; }
+        </style></head><body>
+        <p id="main">正文段落</p>
+        <div id="leaf">独立正文</div>
+        <div class="title">章标题</div>
+        <div class="poem"><p id="poem">诗句一</p></div>
+        <figure id="figure"><img id="pic" src="\(image)" alt="图"><figcaption id="caption">图注</figcaption></figure>
+        <div id="content" role="img" aria-label="插图"></div>
+        </body></html>
+        """, scripts: [
+            EPUBReaderScript.publisherLayout,
+            EPUBReaderScript.artwork(variants: []),
+            EPUBReaderScript.styleEngine
+        ])
+        let stateScript = """
+        (() => {
+          const styles = document.querySelectorAll('#lr-typography-style');
+          const el = styles[0] || null;
+          const p = getComputedStyle(document.querySelector('#main'));
+          const caption = document.querySelector('#caption');
+          const captionStyle = getComputedStyle(caption);
+          const leaf = document.querySelector('#leaf');
+          const content = document.querySelector('#content');
+          const figure = document.querySelector('#figure');
+          const img = document.querySelector('#pic');
+          return [
+            String(styles.length),
+            el ? el.id : '-',
+            String(!!el && el.parentNode === document.head),
+            String(!!el && window.__lrProseStyle === el),
+            String(!!el && window.__lrFontOverrideStyle === el),
+            String(!!el && window.__lrPureLayoutStyle === el),
+            (window.__lrProseStyle ? '1' : '0') + (window.__lrFontOverrideStyle ? '1' : '0') + (window.__lrPureLayoutStyle ? '1' : '0'),
+            p.fontSize,
+            p.lineHeight,
+            p.fontFamily,
+            captionStyle.fontSize,
+            String(leaf.hasAttribute('data-lr-prose-div')),
+            String(content.hasAttribute('data-lr-content-bg')),
+            String(figure.children[0] === img && figure.children[1] === caption && figure.children.length === 2),
+            caption.textContent,
+            document.querySelector('#poem').textContent
+          ];
+        })()
+        """
+        let baselineValue = try await web.evaluateJavaScript(stateScript)
+        let baseline = try XCTUnwrap(baselineValue as? [String])
+        XCTAssertEqual(Array(baseline.prefix(7)), ["0", "-", "false", "false", "false", "false", "000"])
+        XCTAssertEqual(baseline[10], "12px")
+
+        // Check both literal return and actual WKWebView hot-swap safety.
+        let classic = EPUBTypography(inheriting: ReaderPreferences()).selecting(.classic)
+        let appliedClassic = try await web.evaluateJavaScript(EPUBProseStyle.runtimeApplyScript(
+            typography: classic, fixed: false, customFont: nil
+        ))
+        XCTAssertEqual(appliedClassic as? Bool, true)
+        let prose = try await waitForJavaScript(web, stateScript) {
+            $0.count == 16 && $0[0] == "1" && $0[7] == "19px"
+        }
+        XCTAssertEqual(Array(prose.prefix(3)), ["1", "lr-typography-style", "true"])
+        XCTAssertEqual(Array(prose[3...6]), ["true", "false", "false", "100"])
+        XCTAssertNotEqual(prose[8], baseline[8])
+        XCTAssertEqual(prose[10], "12px")
+        XCTAssertEqual(prose[11], "true")
+        XCTAssertEqual(prose[12], "false")
+        XCTAssertEqual(prose[13], "true")
+        XCTAssertEqual(Array(prose[14...15]), ["图注", "诗句一"])
+
+        let pure = EPUBTypography(inheriting: ReaderPreferences()).selecting(.original)
+            .editingPreservingPreset {
+                $0.pureLayout = true
+                $0.fontSize = 22
+            }
+        let appliedPure = try await web.evaluateJavaScript(EPUBProseStyle.runtimeApplyScript(
+            typography: pure, fixed: false, customFont: nil
+        ))
+        XCTAssertEqual(appliedPure as? Bool, true)
+        let pureState = try await waitForJavaScript(web, stateScript) {
+            $0.count == 16 && $0[0] == "1" && $0[7] == "22px"
+        }
+        XCTAssertEqual(Array(pureState[3...6]), ["false", "false", "true", "001"])
+        XCTAssertNotEqual(pureState[8], baseline[8])
+        XCTAssertEqual(pureState[10], "12px")
+        XCTAssertEqual(pureState[11], "true")
+        XCTAssertEqual(pureState[12], "true")
+        XCTAssertEqual(pureState[13], "true")
+        XCTAssertEqual(Array(pureState[14...15]), ["图注", "诗句一"])
+
+        let override = EPUBTypography(inheriting: ReaderPreferences()).selecting(.original)
+            .editingPreservingPreset { $0.overridePublisherFont = true }
+        let appliedOverride = try await web.evaluateJavaScript(EPUBProseStyle.runtimeApplyScript(
+            typography: override, fixed: false, customFont: "LocalReaderFont-Demo"
+        ))
+        XCTAssertEqual(appliedOverride as? Bool, true)
+        let overrideState = try await waitForJavaScript(web, stateScript) {
+            $0.count == 16 && $0[0] == "1" && $0[9].contains("LocalReaderFont-Demo")
+        }
+        XCTAssertEqual(Array(overrideState[3...6]), ["false", "true", "false", "010"])
+        XCTAssertEqual(overrideState[7], baseline[7])
+        XCTAssertEqual(overrideState[8], baseline[8])
+        XCTAssertEqual(overrideState[10], "12px")
+        XCTAssertEqual(overrideState[12], "false")
+        XCTAssertEqual(overrideState[13], "true")
+
+        let clearedFlag = try await web.evaluateJavaScript(EPUBProseStyle.runtimeApplyScript(
+            typography: nil, fixed: false, customFont: nil
+        ))
+        XCTAssertEqual(clearedFlag as? Bool, true)
+        let cleared = try await waitForJavaScript(web, stateScript) {
+            $0.count == 16 && $0[0] == "0"
+        }
+        XCTAssertEqual(Array(cleared.prefix(7)), ["0", "-", "false", "false", "false", "false", "000"])
+        XCTAssertEqual(cleared[7], baseline[7])
+        XCTAssertEqual(cleared[8], baseline[8])
+        XCTAssertEqual(cleared[9], baseline[9])
+        XCTAssertEqual(cleared[10], "12px")
+        XCTAssertEqual(cleared[11], "false")
+        XCTAssertEqual(cleared[12], "false")
+        XCTAssertEqual(cleared[13], "true")
+        XCTAssertEqual(Array(cleared[14...15]), ["图注", "诗句一"])
+    }
+
+    @MainActor
+    func testAsyncBackgroundArtworkPostsArtworkStateMessage() async throws {
+        let image = pngDataURI(width: 400, height: 600)
+        let config = WKWebViewConfiguration()
+        let probe = ArtworkStateProbe()
+        config.userContentController.add(probe, name: EPUBReaderScript.messageHandlerName)
+        for script in [EPUBReaderScript.publisherLayout, EPUBReaderScript.styleEngine] {
+            config.userContentController.addUserScript(WKUserScript(
+                source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 800), configuration: config)
+        let loaded = expectation(description: "synthetic background page loaded")
+        let delegate = LocalHTMLDelegate(loaded)
+        web.navigationDelegate = delegate
+        web.loadHTMLString("""
+        <!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>body { margin: 0 }</style></head>
+        <body><main><section><div class="plate"></div></section></main></body></html>
+        """, baseURL: nil)
+        await fulfillment(of: [loaded], timeout: 15)
+        withExtendedLifetime(delegate) {}
+
+        let applied = try await web.evaluateJavaScript("""
+        window.__lrStyleEngine.apply({
+          kind: 'pureLayout',
+          css: 'body:not([data-lr-art]) p { font-size: 24px !important; }',
+          excluded: '',
+          media: 'img'
+        });
+        """)
+        XCTAssertEqual(applied as? Bool, true)
+        let styleReady = try await web.evaluateJavaScript("""
+        (() => {
+          const style = document.querySelector('#lr-typography-style');
+          return !!style && window.__lrPureLayoutStyle === style;
+        })()
+        """)
+        XCTAssertEqual(styleReady as? Bool, true)
+
+        let css = ".plate { min-height: 240px; background: url('\(image)') center / contain no-repeat; }"
+        _ = try await web.callAsyncJavaScript("""
+            const style = document.createElement('style');
+            style.textContent = css;
+            document.head.appendChild(style);
+            return true;
+            """, arguments: ["css": css], in: nil, contentWorld: .page)
+        _ = try await web.callAsyncJavaScript(
+            EPUBReaderScript.artwork(variants: []) + "\nreturn true;",
+            arguments: [String: Any](), in: nil, contentWorld: .page
+        )
+
+        await fulfillment(of: [probe.received], timeout: 10)
+        XCTAssertEqual(probe.messages.first?["type"] as? String, "artworkState")
+        XCTAssertEqual(probe.messages.first?["active"] as? Bool, true)
+        let stateValue = try await web.evaluateJavaScript("""
+        (() => {
+          const styles = document.querySelectorAll('#lr-typography-style');
+          return [document.body.dataset.lrArt || '-', String(styles.length),
+                  String(!!window.__lrPureLayoutStyle)];
+        })()
+        """)
+        XCTAssertEqual(stateValue as? [String], ["background", "0", "false"])
+    }
+}
+
+@MainActor
+private final class ArtworkStateProbe: NSObject, WKScriptMessageHandler {
+    let received = XCTestExpectation(description: "artwork state message")
+    var messages: [[String: Any]] = []
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let payload = message.body as? [String: Any],
+              payload["type"] as? String == "artworkState" else { return }
+        messages.append(payload)
+        if messages.count == 1 { received.fulfill() }
+    }
 }
 
 @MainActor

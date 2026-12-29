@@ -110,6 +110,12 @@ final class EPUBReflowableSpreadView: EPUBSpreadView {
         scrollView.contentInset = .zero
     }
 
+    func setIllustrationPage(_ value: Bool) {
+        guard isIllustrationPage != value else { return }
+        isIllustrationPage = value
+        updateContentInset()
+    }
+
     override func convertPointToNavigatorSpace(_ point: CGPoint) -> CGPoint {
         var point = point
         if viewModel.scroll {

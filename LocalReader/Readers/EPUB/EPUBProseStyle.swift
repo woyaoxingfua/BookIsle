@@ -7,11 +7,6 @@ enum EPUBProseStyle {
     /// 单行选择器，避免多行字面量与 WebKit 对 XML 命名空间选择器的解析差异。
     private static let excludedProseSelector = #"[role~="heading"], [role~="doc-subtitle"], [role~="caption"], [role~="img"], [data-lr-display-text], pre, code, kbd, samp, table, figure, figcaption, img, svg, math, aside, blockquote, nav, header, footer, address, ol, ul, dl, [role~="doc-footnote"], [role~="doc-endnote"], [role~="doc-endnotes"], [role~="doc-noteref"], [class*="title" i], [class*="caption" i], [class*="note" i], [class*="poem" i], [class*="poetry" i], [class*="stanza" i], [class*="verse" i], [class*="center" i], [class*="epigraph" i], [class*="code" i], [class*="歌词"], [class*="诗"], [style*="writing-mode" i], [style*="white-space" i], [style*="text-align" i], [align], [*|type~="verse"], [*|type~="poem"], [*|type~="footnote"], [*|type~="endnote"], [data-lr-special], [class*="duokan-image"], [class*="biaoti" i], [class*="chatu" i], [class*="shici" i], [class*="yinwen" i], [class*="subtitle" i], [class*="dedication" i], [class*="author" i], [class*="quote" i], [class*="标题"], [class*="引文"], [class*="题记"], [class*="作者"], [class*="图注"]"#
 
-    private static func jsonLiteral(_ value: String) -> String? {
-        guard let data = try? JSONEncoder().encode(value) else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
     /// 解析正文应使用的字体族；自定义字体名仅接受 ASCII 字母数字与连字符。
     private static func resolvedFontFamily(typography: EPUBTypography, customFont: String?) -> String {
         let fallback = typography.fontFamily == .serif ? "serif" : "sans-serif"
@@ -32,83 +27,16 @@ enum EPUBProseStyle {
     body:not([data-lr-art]) div[data-lr-prose-div]
     """
 
-    private enum Style: String {
-        case prose = "Prose"
-        case fontOverride = "FontOverride"
-        case pureLayout = "PureLayout"
+    private struct StyleConfig: Encodable {
+        let kind: String
+        let css: String
+        let excluded: String
+        let media: String
     }
 
-    /// Use one injection lifecycle for reflowable text. Each layer retains its own style handle.
-    private static func styleScript(_ kind: Style, css: String) -> String? {
-        guard let literal = jsonLiteral(css),
-              let excluded = jsonLiteral(excludedProseSelector),
-              let media = jsonLiteral(kind == .pureLayout ? pureMedia : mediaChildren) else { return nil }
-        let pure = kind == .pureLayout
-        return #"""
-        (function apply\#(kind.rawValue)() {
-            const body = document.body;
-            if (!document.head || !body || body.hasAttribute('data-lr-art') || window.__lr\#(kind.rawValue)Style) return;
-            const pure = \#(pure ? "true" : "false");
-            if (document.readyState !== 'complete' &&
-                ((pure && !/[^\s\u200b-\u200d\ufeff]/.test(body.innerText || '')) ||
-                 Array.from(document.querySelectorAll('link[rel~="stylesheet" i]')).some(l => !l.sheet && !l.disabled))) {
-                window.addEventListener('load', apply\#(kind.rawValue), {once:true});
-                return;
-            }
-            for (const viewport of document.querySelectorAll('meta[name="viewport" i]')) {
-                if (/(?:width|height)\s*=\s*[0-9]/i.test(viewport.content || '')) return;
-            }
-            if (getComputedStyle(body).writingMode !== 'horizontal-tb') return;
-            window.__lrPageAnalyzer?.markDisplayText(body);
-            if (pure) {
-                // Do not erase an undecoded standalone plate while artwork waits for onload.
-                if (window.__lrPageAnalyzer?.standaloneBackground(body)) return;
-                window.__lrPageAnalyzer?.markContentBackgrounds(body);
-            }
-
-            // Probe selectors once per document, not once for every div in a long chapter.
-            let excluded = \#(excluded);
-            let media = \#(media);
-            try { body.matches(excluded); }
-            catch (_) { excluded = excluded.split(',').filter(s => !s.includes('[*|')).join(','); }
-            try { body.matches(media); }
-            catch (_) { media = media.replace(', a[*|type~="noteref"] img', ''); }
-            const blocks = 'p,div,h1,h2,h3,h4,h5,h6,ul,ol,li,dl,table,blockquote,pre,hr,figure,section,article,aside,nav,header,footer,main,form,details';
-            for (const div of body.querySelectorAll('div')) {
-                if (div.closest('[data-lr-opening], a, button') || div.closest(excluded)) continue;
-                if (div.querySelector(blocks) || div.querySelector(media)) continue;
-                if (/[^\s\u200b-\u200d\ufeff]/.test(div.textContent || '')) div.setAttribute('data-lr-prose-div', '');
-            }
-            const style = document.createElementNS('http://www.w3.org/1999/xhtml', 'style');
-            style.textContent = \#(literal);
-            document.head.appendChild(style);
-            window.__lr\#(kind.rawValue)Style = style;
-        })();
-        """#
-    }
-
-    /// Select one owner for text metrics before injecting into a spread.
-    static func layoutScript(typography: EPUBTypography?, fixed: Bool, customFont: String?) -> String? {
-        guard !fixed, let typography else { return nil }
-        if typography.pureLayout {
-            return pureLayoutScript(typography: typography, fixed: fixed, customFont: customFont)
-        }
-        if typography.preset == .original {
-            return fontOverrideScript(typography: typography, fixed: fixed, customFont: customFont)
-        }
-        return script(typography: typography, fixed: fixed, customFont: customFont)
-    }
-
-    static func script(
-        typography: EPUBTypography?,
-        fixed: Bool,
-        customFont: String?
-    ) -> String? {
-        guard !fixed, let typography, typography.preset != .original else { return nil }
-
+    private static func proseCSS(typography: EPUBTypography, customFont: String?) -> String {
         let family = resolvedFontFamily(typography: typography, customFont: customFont)
-
-        let css = """
+        return """
         \(proseSelector) {
             font-family: \(family) !important;
             font-size: \(typography.fontSize)px !important;
@@ -137,37 +65,20 @@ enum EPUBProseStyle {
             -webkit-column-break-after: avoid;
         }
         """
-
-        return styleScript(.prose, css: css)
     }
 
     /// 原书模式下仅覆盖正文字体：保留原书的字号、行高、段距、缩进与对齐。
-    static func fontOverrideScript(
-        typography: EPUBTypography?,
-        fixed: Bool,
-        customFont: String?
-    ) -> String? {
-        guard !fixed, let typography, typography.preset == .original,
-              typography.overridePublisherFont, !typography.pureLayout else { return nil }
-
+    private static func fontOverrideCSS(typography: EPUBTypography, customFont: String?) -> String {
         let family = resolvedFontFamily(typography: typography, customFont: customFont)
-        let css = """
+        return """
         \(proseSelector) {
             font-family: \(family) !important;
         }
         """
-
-        return styleScript(.fontOverride, css: css)
     }
 
     /// 纯净排版：剥离原书定位、背景、强制字色与负边距，保留正文和插图。
-    static func pureLayoutScript(
-        typography: EPUBTypography?,
-        fixed: Bool,
-        customFont: String?
-    ) -> String? {
-        guard !fixed, let typography, typography.pureLayout else { return nil }
-
+    private static func pureLayoutCSS(typography: EPUBTypography, customFont: String?) -> String {
         let bodyRule: String
         if typography.preset == .original {
             let fontLine = typography.overridePublisherFont
@@ -200,7 +111,7 @@ enum EPUBProseStyle {
         let pureParagraph = """
         p:not(:where([role~="heading"],[role~="doc-subtitle"],[role~="caption"],[data-lr-display-text],figure *,aside *,table *,nav *,[role~="doc-footnote"] *)):not(:has(\(pureMedia)))
         """
-        let css = """
+        return """
         body:not([data-lr-art]) {
             background-image: none !important;
         }
@@ -275,7 +186,117 @@ enum EPUBProseStyle {
             max-width: 100% !important;
         }
         """
+    }
 
-        return styleScript(.pureLayout, css: css)
+    /// 按互斥优先级选择唯一生效的排版样式配置。
+    private static func makeConfig(
+        typography: EPUBTypography?,
+        fixed: Bool,
+        customFont: String?
+    ) -> StyleConfig? {
+        guard !fixed, let typography else { return nil }
+        if typography.pureLayout {
+            return StyleConfig(
+                kind: "pureLayout",
+                css: pureLayoutCSS(typography: typography, customFont: customFont),
+                excluded: excludedProseSelector,
+                media: pureMedia
+            )
+        }
+        if typography.preset == .original {
+            guard typography.overridePublisherFont else { return nil }
+            return StyleConfig(
+                kind: "fontOverride",
+                css: fontOverrideCSS(typography: typography, customFont: customFont),
+                excluded: excludedProseSelector,
+                media: mediaChildren
+            )
+        }
+        return StyleConfig(
+            kind: "prose",
+            css: proseCSS(typography: typography, customFont: customFont),
+            excluded: excludedProseSelector,
+            media: mediaChildren
+        )
+    }
+
+    private static func encodeConfig(_ config: StyleConfig?) -> String {
+        guard let config,
+              let data = try? JSONEncoder().encode(config),
+              let json = String(data: data, encoding: .utf8) else {
+            return #"{"kind":"none","css":"","excluded":"","media":""}"#
+        }
+        return json
+    }
+
+    static func runtimeConfigJSON(typography: EPUBTypography?, fixed: Bool, customFont: String?) -> String {
+        encodeConfig(makeConfig(typography: typography, fixed: fixed, customFont: customFont))
+    }
+
+    static func runtimeApplyScript(
+        typography: EPUBTypography?,
+        fixed: Bool,
+        customFont: String?
+    ) -> String {
+        "window.__lrStyleEngine?.apply(\(runtimeConfigJSON(typography: typography, fixed: fixed, customFont: customFont)));"
+    }
+
+    /// Use one injection lifecycle for reflowable text. The engine swaps the shared stylesheet in place.
+    private static func applyScript(_ config: StyleConfig) -> String {
+        EPUBReaderScript.styleEngine + "\nwindow.__lrStyleEngine?.apply(\(encodeConfig(config)));"
+    }
+
+    /// Select one owner for text metrics before injecting into a spread.
+    static func layoutScript(typography: EPUBTypography?, fixed: Bool, customFont: String?) -> String? {
+        guard let config = makeConfig(typography: typography, fixed: fixed, customFont: customFont) else {
+            return nil
+        }
+        return applyScript(config)
+    }
+
+    static func script(
+        typography: EPUBTypography?,
+        fixed: Bool,
+        customFont: String?
+    ) -> String? {
+        guard !fixed, let typography, typography.preset != .original else { return nil }
+        let config = StyleConfig(
+            kind: "prose",
+            css: proseCSS(typography: typography, customFont: customFont),
+            excluded: excludedProseSelector,
+            media: mediaChildren
+        )
+        return applyScript(config)
+    }
+
+    static func fontOverrideScript(
+        typography: EPUBTypography?,
+        fixed: Bool,
+        customFont: String?
+    ) -> String? {
+        guard !fixed, let typography, typography.preset == .original,
+              typography.overridePublisherFont, !typography.pureLayout else { return nil }
+        let config = StyleConfig(
+            kind: "fontOverride",
+            css: fontOverrideCSS(typography: typography, customFont: customFont),
+            excluded: excludedProseSelector,
+            media: mediaChildren
+        )
+        return applyScript(config)
+    }
+
+    static func pureLayoutScript(
+        typography: EPUBTypography?,
+        fixed: Bool,
+        customFont: String?
+    ) -> String? {
+        guard !fixed, let typography, typography.pureLayout else { return nil }
+        let config = StyleConfig(
+            kind: "pureLayout",
+            css: pureLayoutCSS(typography: typography, customFont: customFont),
+            excluded: excludedProseSelector,
+            media: pureMedia
+        )
+        return applyScript(config)
     }
 }

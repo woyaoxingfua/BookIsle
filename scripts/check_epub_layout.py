@@ -120,6 +120,195 @@ def check(page, scripts, theme, case):
                 raise AssertionError(marked)
 
 
+def style_scripts():
+    parts = [(SCRIPTS / f"{name}.js").read_text(encoding="utf-8")
+             for name in ("PublisherLayout", "PageAnalyzer", "StyleEngine", "Artwork")]
+    return "\n;\n".join(parts).replace("__LR_VARIANTS__", "[]").replace("__LR_FILL__", "true")
+
+
+def check_style_engine_hot_swap(page):
+    scripts = style_scripts()
+    html = f"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
+    <style>
+    body {{ margin: 0; font: 15px/1.4 serif; }}
+    p {{ margin: 0 }}
+    #box {{ width: 200px; height: 120px; background: url("{IMAGE}") center / contain no-repeat; }}
+    figcaption {{ font-size: 12px }}
+    .poem p {{ text-align: center }}
+    </style></head><body>
+    <p id="prose">正文段落</p>
+    <div id="leaf">独立正文</div>
+    <div class="title">章标题</div>
+    <div class="poem"><p id="poem">诗句一</p></div>
+    <figure id="figure"><img id="pic" src="{IMAGE}" alt="图"><figcaption id="caption">图注</figcaption></figure>
+    <div id="box" role="img" aria-label="插图"></div>
+    <script>document.currentScript.remove();
+    {scripts}
+    </script></body></html>"""
+    page.goto(data_uri("text/html", html.encode()))
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))")
+
+    dom_signature = """() => [
+        document.querySelector('#caption').textContent,
+        document.querySelector('#poem').textContent,
+        document.querySelector('#figure > img') === document.querySelector('#pic'),
+        document.querySelector('#figure > figcaption') === document.querySelector('#caption'),
+        document.body.children.length,
+        document.querySelector('#box').getBoundingClientRect().height > 0
+    ]"""
+    baseline_dom = page.evaluate(dom_signature)
+    metrics = """() => {
+        const p = getComputedStyle(document.querySelector('#prose'));
+        return [p.fontSize, p.lineHeight, p.fontFamily, getComputedStyle(document.querySelector('#caption')).fontSize];
+    }"""
+    baseline_metrics = page.evaluate(metrics)
+
+    def apply(kind, css, excluded=".title, .poem, figure, figcaption", media="img"):
+        page.evaluate("""config => {
+            window.__lrStyleEngine.apply(config);
+        }""", {"kind": kind, "css": css, "excluded": excluded, "media": media})
+
+    def state():
+        return page.evaluate("""() => {
+            const styles = document.querySelectorAll('#lr-typography-style');
+            const el = styles[0] || null;
+            const p = getComputedStyle(document.querySelector('#prose'));
+            const tags = [...document.querySelectorAll('[data-lr-prose-div]')].map(e => e.id);
+            const bgs = [...document.querySelectorAll('[data-lr-content-bg]')].map(e => e.id);
+            const box = document.querySelector('#box');
+            return {
+                count: styles.length,
+                id: el ? el.id : null,
+                inHead: !!el && el.parentNode === document.head,
+                handles: [!!el && window.__lrProseStyle === el, !!el && window.__lrFontOverrideStyle === el, !!el && window.__lrPureLayoutStyle === el],
+                setHandles: [!!window.__lrProseStyle, !!window.__lrFontOverrideStyle, !!window.__lrPureLayoutStyle],
+                fontSize: p.fontSize,
+                lineHeight: p.lineHeight,
+                fontFamily: p.fontFamily,
+                captionSize: getComputedStyle(document.querySelector('#caption')).fontSize,
+                proseDivs: tags,
+                contentBgs: bgs,
+                boxBg: getComputedStyle(box).backgroundImage,
+                dom: (() => [
+                    document.querySelector('#caption').textContent,
+                    document.querySelector('#poem').textContent,
+                    document.querySelector('#figure > img') === document.querySelector('#pic'),
+                    document.querySelector('#figure > figcaption') === document.querySelector('#caption'),
+                    document.body.children.length,
+                    document.querySelector('#box').getBoundingClientRect().height > 0
+                ])()
+            };
+        }""")
+
+    prose_selector = ("body:not([data-lr-art]) p:not(:is(.poem p, figure p, figcaption)):not(.title):not(.poem), "
+                      "body:not([data-lr-art]) div[data-lr-prose-div]")
+    prose_css = prose_selector + " { font-size: 22px !important; line-height: 1.5 !important; }"
+    pure_css = ("body:not([data-lr-art]) *:not([data-lr-content-bg]) { background-image: none !important; } "
+                + prose_selector + " { font-size: 24px !important; line-height: 1.65 !important; }")
+    font_css = prose_selector + ' { font-family: "DemoSerif", serif !important; }'
+
+    apply("prose", prose_css)
+    s = state()
+    assert s["count"] == 1 and s["inHead"], s
+    assert s["handles"] == [True, False, False] and s["setHandles"] == [True, False, False], s
+    assert s["fontSize"] == "22px" and s["lineHeight"] == "33px", s
+    assert s["proseDivs"] == ["leaf"], s
+    assert s["dom"] == baseline_dom and s["captionSize"] == "12px", s
+
+    apply("pureLayout", pure_css)
+    s = state()
+    assert s["count"] == 1 and s["handles"] == [False, False, True] and s["setHandles"] == [False, False, True], s
+    assert s["fontSize"] == "24px" and abs(float(s["lineHeight"].removesuffix("px")) - 39.6) < 0.01, s
+    assert s["contentBgs"] == ["box"] and s["boxBg"] != "none", s
+    assert s["proseDivs"] == ["leaf"], s
+    assert s["dom"] == baseline_dom, s
+
+    apply("fontOverride", font_css)
+    s = state()
+    assert s["count"] == 1 and s["handles"] == [False, True, False] and s["setHandles"] == [False, True, False], s
+    assert "DemoSerif" in s["fontFamily"], s
+    assert s["fontSize"] == "15px" and s["lineHeight"] == "21px", s
+    assert s["contentBgs"] == [], s
+    assert s["dom"] == baseline_dom and s["captionSize"] == "12px", s
+
+    apply("none", "")
+    s = state()
+    assert s["count"] == 0 and s["id"] is None and s["handles"] == [False, False, False] and s["setHandles"] == [False, False, False], s
+    assert s["fontSize"] == baseline_metrics[0] and s["lineHeight"] == baseline_metrics[1]
+    assert s["fontFamily"] == baseline_metrics[2], s
+    assert s["proseDivs"] == [] and s["contentBgs"] == [] and s["boxBg"] != "none", s
+    assert s["dom"] == baseline_dom and s["captionSize"] == "12px", s
+
+    # prose -> none must also restore metrics and strip markers.
+    apply("prose", prose_css)
+    apply("none", "")
+    s = state()
+    assert s["count"] == 0 and s["proseDivs"] == [] and s["contentBgs"] == [], s
+    assert s["fontSize"] == baseline_metrics[0] and s["lineHeight"] == baseline_metrics[1], s
+    assert s["dom"] == baseline_dom, s
+
+    # A page already classified as standalone artwork rejects typography styles.
+    art_html = f"""<!doctype html><html><head><meta charset="utf-8"></head>
+    <body data-lr-art="image"><p id="prose">正文</p><script>document.currentScript.remove();
+    {scripts}</script></body></html>"""
+    page.goto(data_uri("text/html", art_html.encode()))
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))")
+    apply("prose", prose_css)
+    art_state = page.evaluate("""() => ({
+        styles: document.querySelectorAll('#lr-typography-style').length,
+        handles: [!!window.__lrProseStyle, !!window.__lrFontOverrideStyle, !!window.__lrPureLayoutStyle],
+        proseDivs: document.querySelectorAll('[data-lr-prose-div]').length
+    })""")
+    assert art_state == {"styles": 0, "handles": [False, False, False], "proseDivs": 0}, art_state
+
+
+def check_artwork_state_event(page):
+    artwork = (SCRIPTS / "Artwork.js").read_text(encoding="utf-8") \
+        .replace("__LR_VARIANTS__", "[]").replace("__LR_FILL__", "true")
+    parts = [(SCRIPTS / f"{name}.js").read_text(encoding="utf-8")
+             for name in ("PublisherLayout", "PageAnalyzer", "StyleEngine")]
+    scripts = "\n;\n".join(parts)
+    html = f"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
+    <style>body {{ margin: 0 }}</style>
+    <script>
+    window.__lrMessages = [];
+    window.webkit = {{ messageHandlers: {{ localReaderBridge: {{
+        postMessage: m => window.__lrMessages.push(m)
+    }} }} }};
+    </script></head>
+    <body><main><section><div class="plate"></div></section></main>
+    <script>document.currentScript.remove();
+    {scripts}
+    </script></body></html>"""
+    page.goto(data_uri("text/html", html.encode()))
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))")
+    pure_css = "body:not([data-lr-art]) p { font-size: 24px !important; }"
+    page.evaluate("""config => window.__lrStyleEngine.apply(config)""", {
+        "kind": "pureLayout", "css": pure_css,
+        "excluded": "", "media": "img"
+    })
+    assert page.evaluate("""() => !!document.querySelector('#lr-typography-style') &&
+        window.__lrPureLayoutStyle === document.querySelector('#lr-typography-style')"""), "pure layout not applied"
+
+    css = f'.plate{{min-height:240px;background:url("{IMAGE}") center / contain no-repeat}}'
+    page.evaluate("""css => {
+        const style = document.createElement('style');
+        style.textContent = css;
+        document.head.appendChild(style);
+    }""", css)
+    page.evaluate("() => {\n" + artwork + "\n}")
+    page.wait_for_function("document.body.dataset.lrArt === 'background'", timeout=3000)
+    state = page.evaluate("""() => ({
+        art: document.body.dataset.lrArt,
+        messages: window.__lrMessages,
+        hasStyle: !!document.querySelector('#lr-typography-style'),
+        pureHandle: !!window.__lrPureLayoutStyle
+    })""")
+    assert state["art"] == "background", state
+    assert {"type": "artworkState", "active": True} in state["messages"], state
+    assert state["hasStyle"] is False and state["pureHandle"] is False, state
+
+
 def main():
     scripts = load_scripts()
     errors = []
@@ -139,6 +328,14 @@ def main():
             except Exception as exc:
                 raise RuntimeError(f"{width}x{height} {theme} {case}: {exc}") from exc
             passed += 1
+        for test in (check_style_engine_hot_swap, check_artwork_state_event):
+            page.set_viewport_size({"width": 390, "height": 800})
+            try:
+                test(page)
+                if errors:
+                    raise AssertionError(errors)
+            except Exception as exc:
+                raise RuntimeError(f"{test.__name__}: {exc}") from exc
         browser.close()
     print(f"WebKit: {passed} synthetic EPUB layout cases passed")
 

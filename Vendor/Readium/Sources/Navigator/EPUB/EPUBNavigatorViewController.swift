@@ -589,6 +589,22 @@ open class EPUBNavigatorViewController: InputObservableViewController,
     /// Notifies BookIsle when the visible spread finishes checking standalone artwork status.
     public var onStandaloneArtworkStateChange: ((Bool) -> Void)?
 
+    /// Updates standalone artwork state for the spread owning `webView`,
+    /// supporting asynchronous background-image classification after spreadDidLoad.
+    public func updateStandaloneArtwork(_ isArtwork: Bool, for webView: WKWebView) {
+        guard let paginationView else { return }
+        for (_, spread) in paginationView.loadedViews {
+            guard let reflowable = spread as? EPUBReflowableSpreadView,
+                  reflowable.webView === webView else { continue }
+            guard reflowable.isIllustrationPage != isArtwork else { return }
+            reflowable.setIllustrationPage(isArtwork)
+            if paginationView.currentView === reflowable {
+                onStandaloneArtworkStateChange?(isArtwork)
+            }
+            return
+        }
+    }
+
     /// A rejected navigation request during loading or an animation is not an end-of-book signal.
     public var isReadyForPageTurn: Bool {
         state == .idle && (paginationView?.currentView as? EPUBSpreadView)?.isSpreadLoaded == true

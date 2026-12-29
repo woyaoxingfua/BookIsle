@@ -134,6 +134,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     private var isNavigatorReady = false
     private var pendingJumpLocator: Locator?
     private var jumpTask: Task<Void, Never>?
+    private var typographyUpdateTask: Task<Void, Never>?
     private var turningPage = false
     private let loadingIndicator = UIActivityIndicatorView(style: .medium)
     private let loadingLabel = UILabel()
@@ -252,7 +253,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             .removeDuplicates()
             .dropFirst()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.reloadTypography() }
+            .sink { [weak self] _ in self?.applyTypographyUpdate() }
             .store(in: &cancellables)
 
         openTask = Task { [weak self] in
@@ -262,6 +263,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
 
     deinit {
         jumpTask?.cancel()
+        typographyUpdateTask?.cancel()
         openTask?.cancel()
     }
 
@@ -394,6 +396,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
             return
         }
         let replacing = self.navigator != nil
+        typographyUpdateTask?.cancel()
         if let previous = self.navigator {
             previous.delegate = nil
             previous.willMove(toParent: nil)
@@ -887,13 +890,17 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                 source: EPUBReaderScript.artwork(variants: variants, fill: center.epubArtworkFill),
                 injectionTime: .atDocumentEnd, forMainFrameOnly: true
             ))
-        }
-        if let layout = EPUBProseStyle.layoutScript(
-            typography: center.epubTypography, fixed: isFixedLayout,
-            customFont: customFontFamilyNameForCurrentSelection()
-        ) {
             userContentController.addUserScript(WKUserScript(
-                source: layout, injectionTime: .atDocumentEnd, forMainFrameOnly: true
+                source: EPUBReaderScript.styleEngine,
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true
+            ))
+            userContentController.addUserScript(WKUserScript(
+                source: EPUBProseStyle.runtimeApplyScript(
+                    typography: center.epubTypography,
+                    fixed: false,
+                    customFont: customFontFamilyNameForCurrentSelection()
+                ),
+                injectionTime: .atDocumentEnd, forMainFrameOnly: true
             ))
         }
         let script = WKUserScript(
@@ -919,7 +926,18 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                 applyArtworkFit(center.epubArtworkFill, to: webView)
                 Self.applyCanvasTheme(preferences.theme, to: webView)
                 applyVariant(to: webView)
+                if !isFixedLayout {
+                    let styleScript = EPUBProseStyle.runtimeApplyScript(
+                        typography: center.epubTypography,
+                        fixed: false,
+                        customFont: customFontFamilyNameForCurrentSelection()
+                    )
+                    webView.evaluateJavaScript(styleScript, completionHandler: nil)
+                }
             }
+        case "artworkState":
+            guard let webView = message.webView, let active = body["active"] as? Bool else { return }
+            navigator?.updateStandaloneArtwork(active, for: webView)
         case "footnote":
             let label = body["label"] as? String ?? ""
             let text = body["text"] as? String ?? ""
@@ -962,6 +980,39 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     private func applyVariantToLoadedWebViews() {
         for case let webView as WKWebView in loadedWebViews.allObjects {
             applyVariant(to: webView)
+        }
+    }
+
+    private func applyTypographyUpdate() {
+        guard !isFixedLayout, let navigator else { return }
+        if needsFontDeclarationReload() {
+            reloadTypography()
+            return
+        }
+        typographyUpdateTask?.cancel()
+        typographyUpdateTask = Task { @MainActor [weak self, weak navigator] in
+            guard let self, let navigator else { return }
+            let anchor = self.isNavigatorReady ? await navigator.firstVisibleElementLocator() : nil
+            guard !Task.isCancelled, self.navigator === navigator else { return }
+            let script = EPUBProseStyle.runtimeApplyScript(
+                typography: self.center.epubTypography,
+                fixed: false,
+                customFont: self.customFontFamilyNameForCurrentSelection()
+            )
+            for webView in self.loadedWebViews.allObjects {
+                _ = try? await webView.evaluateJavaScript(script)
+            }
+            guard !Task.isCancelled, self.navigator === navigator else { return }
+            navigator.submitPreferences(self.makePreferences())
+            if let anchor {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, self.navigator === navigator else { return }
+                _ = await navigator.evaluateJavaScript(
+                    "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))"
+                )
+                guard !Task.isCancelled, self.navigator === navigator else { return }
+                _ = await navigator.go(to: anchor, options: NavigatorGoOptions(animated: false))
+            }
         }
     }
 

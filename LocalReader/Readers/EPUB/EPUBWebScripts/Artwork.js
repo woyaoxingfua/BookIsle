@@ -7,6 +7,14 @@ window.__lrSetArtworkFill = fill => {
   if (svg) svg.setAttribute('preserveAspectRatio', fill ? 'xMidYMid slice' : 'xMidYMid meet');
 };
 window.__lrArtworkFill = __LR_FILL__;
+function notifyArtworkState(active) {
+  try {
+    window.webkit?.messageHandlers?.localReaderBridge?.postMessage({
+      type: 'artworkState',
+      active: Boolean(active)
+    });
+  } catch (_) {}
+}
 (function layoutArtwork() {
   const body = document.body;
   const specified = document.querySelector('meta[name="lr-page"]');
@@ -91,6 +99,8 @@ window.__lrArtworkFill = __LR_FILL__;
     if (!bgHost) {
       document.head.appendChild(style);
       body.setAttribute('data-lr-art', 'background');
+      window.__lrStyleEngine?.clear?.();
+      notifyArtworkState(true);
       window.__lrSetArtworkFill(window.__lrArtworkFill);
       // Paint a real image in the column. Keep the CSS fallback until it loads.
       // Computed URLs already resolve relative to the external stylesheet.
@@ -124,6 +134,8 @@ window.__lrArtworkFill = __LR_FILL__;
       body.setAttribute('data-lr-art', 'background');
       bgHost.style.setProperty('background-image', 'none', 'important');
       body.appendChild(plate);
+      window.__lrStyleEngine?.clear?.();
+      notifyArtworkState(true);
       window.__lrSetArtworkFill(window.__lrArtworkFill);
     };
     plate.src = url.href;
@@ -131,6 +143,8 @@ window.__lrArtworkFill = __LR_FILL__;
   }
   document.head.appendChild(style);
   body.setAttribute('data-lr-art', 'image');
+  window.__lrStyleEngine?.clear?.();
+  notifyArtworkState(true);
   for (let node = art; node !== body; node = node.parentElement)
     node.setAttribute('data-lr-frame', '');
 

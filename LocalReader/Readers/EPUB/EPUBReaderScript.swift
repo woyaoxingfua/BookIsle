@@ -10,6 +10,9 @@ enum EPUBReaderScript {
     /// Interpret publisher extensions without modifying the source archive or replacing text nodes.
     static let publisherLayout = load("PublisherLayout")
 
+    /// Hot-swappable typography stylesheet owner shared by all spreads.
+    static let styleEngine = load("StyleEngine")
+
     /// Single-image XHTML and empty pages painted by a publisher's CSS background.
     static func artwork(variants: [String], fill: Bool = true) -> String {
         let paths = (try? JSONEncoder().encode(variants)).map { String(decoding: $0, as: UTF8.self) } ?? "[]"
