@@ -152,33 +152,84 @@
         } catch (e) {}
       }
       if (!target) { return ''; }
-      var clone = target.cloneNode(true);
-      var backlinks = clone.querySelectorAll('a[href^="#"], a[role="doc-backlink"], .footnote-back, .backlink');
-      for (var i = 0; i < backlinks.length; i++) {
-        var link = backlinks[i];
+      function isBacklinkAnchor(link) {
+        return Boolean(link && link.matches &&
+          link.matches('a[href^="#"], a[role="doc-backlink"], .footnote-back, .backlink'));
+      }
+      function shouldStripBacklink(link) {
         var text = (link.textContent || '').trim();
-        if (link.getAttribute('role') === 'doc-backlink' || /^[\[\]()（）\s↩↑←]*$/.test(text) || text.length <= 3) {
-          link.remove();
+        return link.getAttribute('role') === 'doc-backlink' ||
+          /^[\[\]()（）\s↩↑←]*$/.test(text) || text.length <= 3;
+      }
+      function extractNote(node) {
+        if (!node) { return { runs: [], text: '' }; }
+        var clone = node.cloneNode(true);
+        // 克隆节点自身即为仅回链锚点时，不视为有效脚注文本。
+        if (isBacklinkAnchor(clone) && shouldStripBacklink(clone)) {
+          return { runs: [], text: '' };
+        }
+        var backlinks = clone.querySelectorAll('a[href^="#"], a[role="doc-backlink"], .footnote-back, .backlink');
+        for (var j = 0; j < backlinks.length; j++) {
+          var link = backlinks[j];
+          if (shouldStripBacklink(link)) {
+            link.remove();
+          }
+        }
+        // Only pass text and a small set of semantic styles to native UI.
+        var runs = [];
+        function visit(node, bold, italic) {
+          if (node.nodeType === 3) {
+            const text = node.nodeValue.replace(/\s+/g, ' ');
+            if (text !== ' ' || runs.length && !runs[runs.length-1].text.endsWith('\n'))
+              runs.push({ text, bold, italic });
+            return;
+          }
+          if (node.nodeType !== 1 || node.matches('script,style,noscript,[hidden]')) return;
+          for (const child of node.childNodes)
+            visit(child, bold || node.matches('b,strong'), italic || node.matches('i,em'));
+          if (node.matches('br,p,li,div,blockquote') && runs.length &&
+              !runs[runs.length-1].text.endsWith('\n')) runs.push({text:'\n'});
+        }
+        visit(clone, false, false);
+        if (runs.length && runs[runs.length-1].text === '\n') runs.pop();
+        return { runs: runs, text: runs.map(run => run.text).join('').trim() };
+      }
+      var direct = extractNote(target);
+      if (direct.text) { return direct; }
+      var unsafeStructure = 'h1,h2,h3,h4,h5,h6,section,article,nav';
+      // 空锚点或仅回链锚点：优先取最近的语义容器。
+      var container = target.closest ? target.closest('li, aside, dd, p') : null;
+      if (container && !(container.querySelector && container.querySelector(unsafeStructure))) {
+        var containerNote = extractNote(container);
+        if (containerNote.text) { return containerNote; }
+      }
+      // 其次取无块级子元素的叶级父 div。
+      var parentDiv = target.closest ? target.closest('div') : null;
+      if (parentDiv && !(parentDiv.querySelector && parentDiv.querySelector(
+          'h1,h2,h3,h4,h5,h6,section,article,nav,p,div,table,ul,ol,dl,blockquote,pre,figure'))) {
+        var divNote = extractNote(parentDiv);
+        if (divNote.text) { return divNote; }
+      }
+      // 最后检查紧邻的非空白后继兄弟节点，仅接受安全单块以免吞并章节。
+      var next = target.nextSibling;
+      while (next && next.nodeType === 3 && !(next.nodeValue || '').trim()) {
+        next = next.nextSibling;
+      }
+      if (next && next.nodeType === 1) {
+        var nextTag = next.localName ? next.localName.toLowerCase() : '';
+        var safeNext = nextTag === 'p' || nextTag === 'li' || nextTag === 'aside' ||
+          nextTag === 'dd' || nextTag === 'blockquote';
+        if (nextTag === 'div') {
+          safeNext = !next.querySelector(
+            'h1,h2,h3,h4,h5,h6,section,article,nav,table,ul,ol,dl,figure') &&
+            next.querySelectorAll('p,div,blockquote,pre,li,aside,dd,header,footer,main,form,hr').length <= 1;
+        }
+        if (safeNext) {
+          var siblingNote = extractNote(next);
+          if (siblingNote.text) { return siblingNote; }
         }
       }
-      // Only pass text and a small set of semantic styles to native UI.
-      var runs = [];
-      function visit(node, bold, italic) {
-        if (node.nodeType === 3) {
-          const text = node.nodeValue.replace(/\s+/g, ' ');
-          if (text !== ' ' || runs.length && !runs[runs.length-1].text.endsWith('\n'))
-            runs.push({ text, bold, italic });
-          return;
-        }
-        if (node.nodeType !== 1 || node.matches('script,style,noscript,[hidden]')) return;
-        for (const child of node.childNodes)
-          visit(child, bold || node.matches('b,strong'), italic || node.matches('i,em'));
-        if (node.matches('br,p,li,div,blockquote') && runs.length &&
-            !runs[runs.length-1].text.endsWith('\n')) runs.push({text:'\n'});
-      }
-      visit(clone, false, false);
-      if (runs.length && runs[runs.length-1].text === '\n') runs.pop();
-      return { runs, text:runs.map(run => run.text).join('').trim() };
+      return '';
     } catch (e) {
       return '';
     }

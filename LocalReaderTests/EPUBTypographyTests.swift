@@ -2003,6 +2003,317 @@ final class EPUBTypographyTests: XCTestCase {
         """)
         XCTAssertEqual(stateValue as? [String], ["background", "0", "false"])
     }
+
+    @MainActor
+    func testPureLayoutProtectsBlockquotePreCodeAndTableHeader() async throws {
+        let typography = EPUBTypography(inheriting: ReaderPreferences()).selecting(.original)
+            .editingPreservingPreset {
+                $0.pureLayout = true
+                $0.fontSize = 22
+            }
+        let pure = try XCTUnwrap(EPUBProseStyle.pureLayoutScript(
+            typography: typography, fixed: false, customFont: nil
+        ))
+        XCTAssertTrue(pure.contains("blockquote *,pre *"))
+        XCTAssertTrue(pure.contains("body:not([data-lr-art]) blockquote p {"))
+        XCTAssertTrue(pure.contains("body:not([data-lr-art]) pre code {"))
+        let web = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>
+        body { margin: 0; font-family: serif; }
+        p { font-size: 13px; text-indent: 4px; }
+        </style></head>
+        <body>
+        <p id="prose">普通正文段落内容，用于验证纯净排版样式。</p>
+        <blockquote id="quote"><p id="quote-p">引用段落内容。</p></blockquote>
+        <pre id="pre"><code id="pre-code">let value = 1</code></pre>
+        <table><thead><tr><th id="th">表头</th></tr></thead>
+        <tbody><tr><td id="td">单元格</td></tr></tbody></table>
+        <p id="code-p">行内 <code id="inline-code">x = 1</code> 代码</p>
+        </body></html>
+        """, scripts: [
+            EPUBReaderScript.publisherLayout, EPUBReaderScript.artwork(variants: []), pure
+        ])
+        let script = """
+        (() => {
+          const style = id => getComputedStyle(document.getElementById(id));
+          const mono = css => css.fontFamily.toLowerCase().includes('monospace') ||
+            css.fontFamily.includes('Menlo');
+          const start = css => css.textAlign === 'start' || css.textAlign === 'left';
+          const prose = style('prose'), quote = style('quote'), quoteP = style('quote-p');
+          const pre = style('pre'), preCode = style('pre-code'), th = style('th'), td = style('td');
+          const inlineCode = style('inline-code');
+          return [
+            prose.fontSize, prose.textIndent, prose.textAlign,
+            quote.borderLeftWidth, quote.borderLeftStyle,
+            String(parseFloat(quote.paddingLeft) > 0), String(parseFloat(quote.marginTop) > 0),
+            quoteP.textIndent, String(start(quoteP)),
+            String(mono(pre)), pre.whiteSpace, pre.overflowX,
+            String(parseFloat(pre.paddingTop) > 0), String(parseFloat(pre.marginTop) > 0),
+            pre.borderTopWidth, pre.borderTopStyle, pre.borderRadius, pre.textIndent, String(start(pre)),
+            String(mono(preCode)), String(preCode.fontSize === pre.fontSize), preCode.textIndent,
+            String(mono(inlineCode)),
+            th.fontWeight, String(parseFloat(th.paddingTop) > 0), String(parseFloat(th.paddingLeft) > 0),
+            th.borderBottomWidth, String(start(th)),
+            String(parseFloat(td.paddingTop) > 0), String(parseFloat(td.paddingLeft) > 0),
+            td.borderBottomWidth, String(start(td))
+          ];
+        })()
+        """
+        let expected = [
+            "22px", "44px", "justify",
+            "3px", "solid", "true", "true",
+            "0px", "true",
+            "true", "pre-wrap", "auto", "true", "true", "1px", "solid", "6px", "0px", "true",
+            "true", "true", "0px",
+            "true",
+            "600", "true", "true", "1px", "true",
+            "true", "true", "1px", "true"
+        ]
+        let result = try await waitForJavaScript(web, script) { $0 == expected }
+        XCTAssertEqual(result, expected)
+    }
+
+    @MainActor
+    func testVerticalRLArtworkAndTypographySafety() async throws {
+        let image = pngDataURI(width: 400, height: 600)
+        let scripts = [EPUBReaderScript.publisherLayout, EPUBReaderScript.artwork(variants: [])]
+
+        // 竖排单图独立图页：一屏铺满并支持 cover/contain 切换。
+        let imageWeb = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <style>html, body { margin: 0; writing-mode: vertical-rl; }</style></head>
+        <body><img id="art" src="\(image)" alt=""></body></html>
+        """, scripts: scripts)
+        let imageState = try await waitForJavaScript(imageWeb, timeout: 8, """
+        (() => {
+          const img = document.querySelector('#art');
+          return [document.body.getAttribute('data-lr-art') || '-', String(img.naturalWidth)];
+        })()
+        """) { $0.count == 2 && $0[0] == "image" && $0[1] == "400" }
+        XCTAssertEqual(imageState, ["image", "400"])
+        for fill in [true, false] {
+            let result = try await imageWeb.evaluateJavaScript("""
+            (() => {
+              window.__lrSetArtworkFill(\(fill ? "true" : "false"));
+              const img = document.querySelector('#art');
+              const rect = img.getBoundingClientRect(), css = getComputedStyle(img);
+              return [String(Math.round(rect.width - innerWidth)), String(Math.round(rect.height - innerHeight)),
+                String(Math.round(rect.x)), String(Math.round(rect.y)),
+                css.objectFit, css.mixBlendMode, getComputedStyle(document.body).writingMode];
+            })()
+            """)
+            XCTAssertEqual(result as? [String],
+                ["0", "0", "0", "0", fill ? "cover" : "contain", "normal", "vertical-rl"])
+        }
+
+        // 竖排纯背景图独立图页。
+        let backgroundWeb = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <style>
+        html, body { margin: 0; writing-mode: vertical-rl; }
+        body { background-image: url("\(image)"); background-repeat: no-repeat;
+          background-size: contain; background-position: center; }
+        </style></head>
+        <body><p>&#12288;</p></body></html>
+        """, scripts: scripts)
+        let backgroundState = try await waitForJavaScript(backgroundWeb, timeout: 8, """
+        (() => {
+          const frame = document.querySelector('body > img[data-lr-frame]');
+          return [document.body.getAttribute('data-lr-art') || '-',
+            String(frame ? frame.naturalWidth : 0)];
+        })()
+        """) { $0 == ["background", "400"] }
+        XCTAssertEqual(backgroundState, ["background", "400"])
+        for fill in [true, false] {
+            let result = try await backgroundWeb.evaluateJavaScript("""
+            (() => {
+              window.__lrSetArtworkFill(\(fill ? "true" : "false"));
+              const frame = document.querySelector('body > img[data-lr-frame]');
+              const rect = frame.getBoundingClientRect(), css = getComputedStyle(frame);
+              return [String(Math.round(rect.width - innerWidth)), String(Math.round(rect.height - innerHeight)),
+                String(Math.round(rect.x)), String(Math.round(rect.y)), css.objectFit,
+                getComputedStyle(document.body).writingMode];
+            })()
+            """)
+            XCTAssertEqual(result as? [String],
+                ["0", "0", "0", "0", fill ? "cover" : "contain", "vertical-rl"])
+        }
+
+        // 反例：带可见图注的竖排图片页不被接管。
+        let captionWeb = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <style>html, body { margin: 0; writing-mode: vertical-rl; }</style></head>
+        <body><figure><img id="art" src="\(image)" alt=""><figcaption id="cap">竖排图注</figcaption></figure></body></html>
+        """, scripts: scripts)
+        _ = try await waitForJavaScript(captionWeb, timeout: 5, """
+        (() => [String(document.querySelector('#art').naturalWidth)])()
+        """) { $0 == ["400"] }
+        try await Task.sleep(nanoseconds: 200_000_000)
+        let captionState = try await captionWeb.evaluateJavaScript("""
+        (() => {
+          const cap = document.querySelector('#cap');
+          return [String(document.body.hasAttribute('data-lr-art')),
+            String(!document.querySelector('[data-lr-frame]')),
+            String(cap.getBoundingClientRect().height > 0), cap.textContent];
+        })()
+        """)
+        XCTAssertEqual(captionState as? [String], ["false", "true", "true", "竖排图注"])
+
+        // 竖排文档允许 StyleEngine 应用排版，并正确标记中文标题。
+        let comfort = EPUBTypography(inheriting: ReaderPreferences()).selecting(.comfort)
+        let applyVertical = EPUBProseStyle.runtimeApplyScript(
+            typography: comfort, fixed: false, customFont: nil)
+        let textWeb = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <style>html, body { margin: 0; writing-mode: vertical-rl; }</style></head>
+        <body><h1 id="vertical-title">竖排标题</h1>
+        <p id="prose">竖排正文内容，用于验证排版样式可在竖排文档中正常应用。</p></body></html>
+        """, scripts: [
+            EPUBReaderScript.publisherLayout,
+            EPUBReaderScript.artwork(variants: []),
+            EPUBReaderScript.styleEngine,
+            applyVertical
+        ])
+        let textState = try await waitForJavaScript(textWeb, timeout: 5, """
+        (() => {
+          const title = document.querySelector('#vertical-title');
+          const prose = document.querySelector('#prose');
+          return [String(title.hasAttribute('data-lr-ink')),
+            String(!!document.querySelector('#lr-typography-style')),
+            String(!!window.__lrProseStyle),
+            getComputedStyle(prose).fontSize,
+            getComputedStyle(document.body).writingMode];
+        })()
+        """) { $0 == ["true", "true", "true", "20px", "vertical-rl"] }
+        XCTAssertEqual(textState, ["true", "true", "true", "20px", "vertical-rl"])
+
+        // 竖排末尾分隔线不被 trimTrailingBlankPage 误裁。
+        let trimWeb = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <style>
+        html { width: 390px; height: 300px; writing-mode: vertical-rl;
+          column-width: 300px; column-gap: 0; column-fill: auto; }
+        body { margin: 0; writing-mode: vertical-rl; }
+        p { margin: 0; width: 600px; height: 300px; font-size: 16px; line-height: 20px; }
+        hr { margin: 0; border: 0; border-top: 1px solid #333; }
+        </style></head>
+        <body><p>竖排正文内容</p><hr id="rule"></body></html>
+        """, width: 390, height: 300)
+        let trimState = try await trimWeb.evaluateJavaScript("""
+        (() => {
+          window.__lrTypographyEnhance.trimTrailingBlankPage();
+          const hr = document.querySelector('#rule');
+          return [String(hr.hasAttribute('data-lr-tail-trim')),
+            String(getComputedStyle(hr).display !== 'none'),
+            getComputedStyle(document.body).writingMode];
+        })()
+        """)
+        XCTAssertEqual(trimState as? [String], ["false", "true", "vertical-rl"])
+
+        // 竖排 Readium CSS 与横排一致保留标题及图注护色。
+        let testFile = URL(fileURLWithPath: #filePath)
+        let cssURL = testFile.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent(
+                "Vendor/Readium/Sources/Navigator/EPUB/Assets/Static/readium-css/cjk-vertical/ReadiumCSS-after.css")
+        let css = try String(contentsOf: cssURL, encoding: .utf8)
+        XCTAssertEqual(
+            css.components(separatedBy: ":not(:where([data-lr-ink],[data-lr-ink] *))").count - 1, 3)
+        XCTAssertTrue(css.contains(
+            #":root[style*="readium-sepia-on"] *:not(a):not(:where([data-lr-ink],[data-lr-ink] *)) {"#))
+        XCTAssertTrue(css.contains(
+            #":root[style*="--USER__backgroundColor"] *:not(:where([data-lr-ink],[data-lr-ink] *)) {"#))
+        XCTAssertTrue(css.contains(
+            #":root[style*="--USER__textColor"] *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(pre):not(:where([data-lr-ink],[data-lr-ink] *)) {"#))
+    }
+
+    @MainActor
+    func testEmptyAnchorFootnoteExtractionAndGuard() async throws {
+        let bridge = EPUBReaderScript.makeUserScript(initialConversion: .none)
+        let cases: [(String, String, String)] = [
+            ("wrapped",
+             ##"<li id="wrap"><a id="fn-empty"></a>这是包裹式空锚点脚注正文。</li><p><a href="#fn-empty" role="doc-noteref">1</a></p>"##,
+             "这是包裹式空锚点脚注正文。"),
+            ("backlink",
+             ##"<p><a id="fn-back" role="doc-backlink" href="#ref">↩</a>仅回链锚点脚注正文。</p><p><a href="#fn-back" role="doc-noteref">2</a></p>"##,
+             "仅回链锚点脚注正文。"),
+            ("sibling",
+             ##"<a id="fn-sib"></a><p>紧邻兄弟段落脚注正文。</p><p><a href="#fn-sib" role="doc-noteref">3</a></p>"##,
+             "紧邻兄弟段落脚注正文。"),
+            ("section-guard",
+             ##"<a id="fn-bad"></a><section><h2>下一章</h2><p>不应被吞并的正文</p></section><p><a href="#fn-bad" role="doc-noteref">4</a></p>"##,
+             ""),
+            ("container-guard",
+             ##"<div class="container"><a id="fn-bad2"></a><h2>标题</h2><p>长正文</p></div><p><a href="#fn-bad2" role="doc-noteref">5</a></p>"##,
+             ""),
+        ]
+        for (name, body, expected) in cases {
+            let probe = NoteProbe()
+            let web = try await loadTestPage("""
+            <!doctype html><html lang="zh"><head><meta charset="utf-8"></head>
+            <body>\(body)</body></html>
+            """, noteProbe: probe, scripts: [bridge])
+            _ = try await web.evaluateJavaScript("""
+            document.querySelector('a[role="doc-noteref"]').click(); true
+            """)
+            await fulfillment(of: [probe.opened], timeout: 5)
+            XCTAssertEqual(probe.note?["text"] as? String, expected, name)
+            withExtendedLifetime(web) {}
+        }
+    }
+
+    @MainActor
+    func testNonChineseHeadingInkAndReflowableViewportMeta() async throws {
+        let inkWeb = try await loadTestPage("""
+        <!doctype html><html lang="en"><head><meta charset="utf-8">
+        <style>body { margin: 0; }</style></head>
+        <body>
+        <h1 id="title">Chapter One</h1>
+        <figure><figcaption id="caption">Plate One</figcaption></figure>
+        <div class="chapter-title" id="wrapped"><p>Nested paragraph in title</p></div>
+        <p>English body copy for layout detection.</p>
+        </body></html>
+        """)
+        let inkState = try await inkWeb.evaluateJavaScript("""
+        (() => [
+          String(document.querySelector('#title').hasAttribute('data-lr-ink')),
+          String(document.querySelector('#caption').hasAttribute('data-lr-ink')),
+          String(document.querySelector('#wrapped').hasAttribute('data-lr-ink')),
+          String(!!document.querySelector('[data-lr-typography-style]'))
+        ])()
+        """)
+        XCTAssertEqual(inkState as? [String], ["true", "true", "false", "false"])
+
+        let comfort = EPUBTypography(inheriting: ReaderPreferences()).selecting(.comfort)
+        let viewportWeb = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=600, height=800">
+        <style>body { margin: 0; } p { font-size: 15px; }</style></head>
+        <body><p id="prose">正文内容，用于验证可重排文档不因数值 viewport 元信息拒绝排版样式。</p></body></html>
+        """, scripts: [
+            EPUBReaderScript.publisherLayout,
+            EPUBReaderScript.styleEngine
+        ])
+        let applied = try await viewportWeb.evaluateJavaScript(
+            EPUBProseStyle.runtimeApplyScript(typography: comfort, fixed: false, customFont: nil))
+        XCTAssertEqual(applied as? Bool, true)
+        let viewportState = try await waitForJavaScript(viewportWeb, timeout: 5, """
+        (() => {
+          const prose = getComputedStyle(document.querySelector('#prose'));
+          return [String(!!document.querySelector('#lr-typography-style')),
+            String(!!window.__lrProseStyle), prose.fontSize,
+            String(document.body.hasAttribute('data-lr-art'))];
+        })()
+        """) { $0 == ["true", "true", "20px", "false"] }
+        XCTAssertEqual(viewportState, ["true", "true", "20px", "false"])
+
+        let pure = EPUBTypography(inheriting: ReaderPreferences()).selecting(.original)
+            .editingPreservingPreset { $0.pureLayout = true }
+        XCTAssertNil(EPUBProseStyle.layoutScript(typography: comfort, fixed: true, customFont: nil))
+        XCTAssertNil(EPUBProseStyle.layoutScript(typography: pure, fixed: true, customFont: nil))
+        XCTAssertNil(EPUBProseStyle.pureLayoutScript(typography: pure, fixed: true, customFont: nil))
+    }
 }
 
 @MainActor

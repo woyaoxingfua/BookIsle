@@ -64,12 +64,8 @@
     }
     pendingConfig = null;
 
-    for (const viewport of document.querySelectorAll('meta[name="viewport" i]')) {
-      if (/(?:width|height)\s*=\s*[0-9]/i.test(viewport.content || '')) {
-        return clear();
-      }
-    }
-    if (getComputedStyle(body).writingMode !== 'horizontal-tb') {
+    const writingMode = getComputedStyle(body).writingMode;
+    if (writingMode !== 'horizontal-tb' && writingMode !== 'vertical-rl') {
       return clear();
     }
     window.__lrPageAnalyzer?.markDisplayText(body);

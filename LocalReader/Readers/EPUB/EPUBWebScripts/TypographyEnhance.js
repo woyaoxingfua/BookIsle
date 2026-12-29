@@ -14,9 +14,12 @@
     const horizontal = context.horizontal !== undefined
       ? context.horizontal
       : getComputedStyle(body).writingMode === 'horizontal-tb';
+    const vertical = context.vertical !== undefined
+      ? context.vertical
+      : getComputedStyle(body).writingMode === 'vertical-rl';
     const chinese = context.chinese !== undefined
       ? context.chinese
-      : horizontal && (body.matches(':lang(zh)') ||
+      : (horizontal || vertical) && (body.matches(':lang(zh)') ||
           (!body.closest('[lang],[*|lang]') &&
             /[\u3400-\u9fff]{6}/.test(body.textContent.slice(0, 1200))));
     const create = context.create ||
@@ -32,10 +35,14 @@
     currentHorizontal = horizontal;
     currentIsBlank = isBlank;
 
-    if (chinese) {
+    // 标题与图注护色标记与语言无关，需在中文专属排版之前处理。
+    if (!body.hasAttribute('data-lr-art')) {
       for (const title of body.querySelectorAll('h1,h2,h3,h4,h5,h6,.chapter-title,.biaoti,figcaption,.duokan-image-maintitle,.duokan-image-subtitle')) {
         if (!title.querySelector('p,section,article,table')) title.setAttribute('data-lr-ink', '');
       }
+    }
+
+    if (chinese) {
       const typography = create('style');
       typography.setAttribute('data-lr-typography-style', '');
       typography.textContent = `

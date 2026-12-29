@@ -20,8 +20,9 @@ function notifyArtworkState(active) {
   const specified = document.querySelector('meta[name="lr-page"]');
   const isBlank = s => !s || !s.replace(/[\s\u00a0\u200b-\u200d\ufeff\u3000]+/g, '');
   const analyzer = window.__lrPageAnalyzer;
-  if (!analyzer || !body || body.hasAttribute('data-lr-art') ||
-      getComputedStyle(body).writingMode !== 'horizontal-tb') return;
+  if (!analyzer || !body || body.hasAttribute('data-lr-art')) return;
+  const writingMode = getComputedStyle(body).writingMode;
+  if (writingMode !== 'horizontal-tb' && writingMode !== 'vertical-rl') return;
   if (document.readyState !== 'complete' &&
       Array.from(document.querySelectorAll('link[rel~="stylesheet" i]')).some(l => !l.sheet && !l.disabled)) {
     window.addEventListener('load', layoutArtwork, { once:true });
@@ -73,7 +74,7 @@ function notifyArtworkState(active) {
     ':root body[data-lr-art] [data-lr-frame] {',
     ' display:block !important; position:static !important; float:none !important;',
     ' box-sizing:border-box !important; margin:0 !important; padding:0 !important;',
-    ' width:100% !important; max-width:none !important; height:100vh !important;',
+    ' width:100vw !important; max-width:none !important; height:100vh !important;',
     ' max-height:100vh !important; min-height:0 !important; border:0 !important;',
     ' line-height:0 !important; text-indent:0 !important; object-fit:var(--lr-art-fit,contain) !important; object-position:center !important;',
     ' background-attachment:scroll !important; background-repeat:no-repeat !important;',
@@ -82,7 +83,7 @@ function notifyArtworkState(active) {
     ' mix-blend-mode:normal !important;',
     '}',
     'body[data-lr-art="background"] > :not([data-lr-frame]) { display:none !important; }',
-    'body[data-lr-art="background"] { min-height:100vh !important;',
+    'body[data-lr-art="background"] { min-width:100vw !important; min-height:100vh !important;',
     ' background-attachment:scroll !important; background-size:var(--lr-art-fit,contain) !important;',
     ' background-repeat:no-repeat !important; background-position:center !important; }'
   ].join('\n');
@@ -106,7 +107,8 @@ function notifyArtworkState(active) {
       // Computed URLs already resolve relative to the external stylesheet.
       let url;
       try { url = new URL(candidate.url, document.baseURI); } catch (_) { return; }
-      if (url.protocol !== location.protocol || url.host !== location.host) return;
+      if (url.protocol !== 'data:' &&
+          (url.protocol !== location.protocol || url.host !== location.host)) return;
       const plate = makePlate();
       plate.onload = () => {
         if (!plate.naturalWidth) return;

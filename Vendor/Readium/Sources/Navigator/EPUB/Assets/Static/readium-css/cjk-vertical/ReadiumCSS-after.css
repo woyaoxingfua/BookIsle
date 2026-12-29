@@ -345,7 +345,7 @@ body {
 
 /* we don’t need to redeclare bg-color and color for :root since we will inherit and update from day/default mode */
 
-:root[style*="readium-sepia-on"] *:not(a) {
+:root[style*="readium-sepia-on"] *:not(a):not(:where([data-lr-ink],[data-lr-ink] *)) {
   color: inherit !important;
   background-color: transparent !important;
 }
@@ -472,7 +472,7 @@ body {
   background-color: var(--USER__backgroundColor) !important;
 }
 
-:root[style*="--USER__backgroundColor"] * {
+:root[style*="--USER__backgroundColor"] *:not(:where([data-lr-ink],[data-lr-ink] *)) {
   background-color: transparent !important;
 }
 
@@ -480,7 +480,7 @@ body {
   color: var(--USER__textColor) !important;
 }
 
-:root[style*="--USER__textColor"] *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(pre) {
+:root[style*="--USER__textColor"] *:not(h1):not(h2):not(h3):not(h4):not(h5):not(h6):not(pre):not(:where([data-lr-ink],[data-lr-ink] *)) {
   color: inherit !important;
 }
 

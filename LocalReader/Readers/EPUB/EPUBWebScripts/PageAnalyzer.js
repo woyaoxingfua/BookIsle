@@ -35,8 +35,9 @@
   }
 
   function standaloneBackground(body) {
-    if (!body || body.hasAttribute('data-lr-art') || !blank(body.innerText) ||
-        getComputedStyle(body).writingMode !== 'horizontal-tb') return null;
+    if (!body || body.hasAttribute('data-lr-art') || !blank(body.innerText)) return null;
+    const writingMode = getComputedStyle(body).writingMode;
+    if (writingMode !== 'horizontal-tb' && writingMode !== 'vertical-rl') return null;
     let found = null;
     const walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT, {
       acceptNode: el => getComputedStyle(el).display === 'none'

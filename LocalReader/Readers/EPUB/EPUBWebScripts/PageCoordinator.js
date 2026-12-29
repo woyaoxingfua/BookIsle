@@ -19,10 +19,12 @@
     return null;
   };
   const create = tag => document.createElementNS('http://www.w3.org/1999/xhtml', tag);
-  const horizontal = getComputedStyle(body).writingMode === 'horizontal-tb';
-  const chinese = horizontal && (body.matches(':lang(zh)') ||
+  const writingMode = getComputedStyle(body).writingMode;
+  const horizontal = writingMode === 'horizontal-tb';
+  const vertical = writingMode === 'vertical-rl';
+  const chinese = (horizontal || vertical) && (body.matches(':lang(zh)') ||
     (!body.closest('[lang],[*|lang]') && /[\u3400-\u9fff]{6}/.test(body.textContent.slice(0,1200))));
-  const ctx = { body, horizontal, chinese, create, isBlank, firstVisibleChild };
+  const ctx = { body, horizontal, vertical, chinese, create, isBlank, firstVisibleChild };
 
   window.__lrDuokanCompat?.run(ctx);
   window.__lrTypographyEnhance?.run(ctx);

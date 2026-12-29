@@ -109,7 +109,7 @@ enum EPUBProseStyle {
         }
 
         let pureParagraph = """
-        p:not(:where([role~="heading"],[role~="doc-subtitle"],[role~="caption"],[data-lr-display-text],figure *,aside *,table *,nav *,[role~="doc-footnote"] *)):not(:has(\(pureMedia)))
+        p:not(:where([role~="heading"],[role~="doc-subtitle"],[role~="caption"],[data-lr-display-text],figure *,aside *,table *,nav *,[role~="doc-footnote"] *,blockquote *,pre *)):not(:has(\(pureMedia)))
         """
         return """
         body:not([data-lr-art]) {
@@ -138,17 +138,7 @@ enum EPUBProseStyle {
             color: inherit !important;
         }
         body:not([data-lr-art]) :is(p, div, section, article, main, blockquote, h1, h2, h3, h4, h5, h6, figure, table, ul, ol, li, dl, dd, dt):not([data-lr-controls]):not([data-lr-notes]) {
-            margin-left: 0 !important;
-            margin-right: 0 !important;
-        }
-        body:not([data-lr-art]) \(pureParagraph),
-        body:not([data-lr-art]) div[data-lr-prose-div] {
-            margin-block-start: 0 !important;
-            margin-block-end: 0 !important;
-        }
-        body:not([data-lr-art]) :is(h1, h2, h3, h4, h5, h6) {
-            margin-block-start: 0 !important;
-            margin-block-end: 0 !important;
+            margin-inline: 0 !important;
         }
         body:not([data-lr-art]) :is(h1, h2, h3, h4, h5, h6) {
             line-height: 1.35 !important;
@@ -160,6 +150,42 @@ enum EPUBProseStyle {
         }
         body:not([data-lr-art]) :is(\(pureParagraph), div[data-lr-prose-div]) {
             \(bodyRule)
+        }
+        body:not([data-lr-art]) blockquote {
+            margin-block: 0.8em !important;
+            margin-inline: 0 !important;
+            padding-inline-start: 1em !important;
+            border-inline-start: 3px solid currentColor !important;
+        }
+        body:not([data-lr-art]) blockquote p {
+            text-indent: 0 !important;
+            text-align: start !important;
+        }
+        body:not([data-lr-art]) pre {
+            font-family: ui-monospace, Menlo, monospace !important;
+            white-space: pre-wrap !important;
+            overflow-x: auto !important;
+            padding: 0.75em 1em !important;
+            margin-block: 0.8em !important;
+            text-indent: 0 !important;
+            text-align: start !important;
+            border: 1px solid currentColor !important;
+            border-radius: 6px !important;
+        }
+        body:not([data-lr-art]) code {
+            font-family: ui-monospace, Menlo, monospace !important;
+            font-size: 0.9em !important;
+        }
+        body:not([data-lr-art]) pre code {
+            font-size: inherit !important;
+        }
+        body:not([data-lr-art]) th, body:not([data-lr-art]) td {
+            padding: 0.4em 0.6em !important;
+            border-bottom: 1px solid currentColor !important;
+            text-align: start !important;
+        }
+        body:not([data-lr-art]) th {
+            font-weight: 600 !important;
         }
         body:not([data-lr-art]) :is(img, svg, picture):not(a.duokan-footnote img, a[role~="doc-noteref"] img, a[*|type~="noteref"] img) {
             max-width: 100% !important;

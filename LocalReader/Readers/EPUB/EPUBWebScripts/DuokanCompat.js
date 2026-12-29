@@ -24,9 +24,12 @@
     const horizontal = context.horizontal !== undefined
       ? context.horizontal
       : getComputedStyle(body).writingMode === 'horizontal-tb';
+    const vertical = context.vertical !== undefined
+      ? context.vertical
+      : getComputedStyle(body).writingMode === 'vertical-rl';
     const chinese = context.chinese !== undefined
       ? context.chinese
-      : horizontal && (body.matches(':lang(zh)') ||
+      : (horizontal || vertical) && (body.matches(':lang(zh)') ||
           (!body.closest('[lang],[*|lang]') &&
             /[\u3400-\u9fff]{6}/.test(body.textContent.slice(0, 1200))));
     const create = context.create ||
