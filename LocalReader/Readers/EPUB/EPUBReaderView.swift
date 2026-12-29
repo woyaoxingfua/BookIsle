@@ -135,6 +135,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
     private var pendingJumpLocator: Locator?
     private var jumpTask: Task<Void, Never>?
     private var typographyUpdateTask: Task<Void, Never>?
+    private var imageLoadTask: Task<Void, Never>?
     private var turningPage = false
     private let loadingIndicator = UIActivityIndicatorView(style: .medium)
     private let loadingLabel = UILabel()
@@ -265,6 +266,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         jumpTask?.cancel()
         typographyUpdateTask?.cancel()
         openTask?.cancel()
+        imageLoadTask?.cancel()
     }
 
     func update(preferences newPreferences: ReaderPreferences) {
@@ -1051,6 +1053,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
 
     private func handleImageMessage(_ body: [String: Any]) {
         let caption = body["caption"] as? String
+        let docHref = body["documentHref"] as? String
         let clickedImage = (body["dataURL"] as? String).flatMap { Self.image(fromDataURL: $0) }
         let rawItems = body["items"] as? [[String: Any]] ?? []
         var items: [EPUBImageGalleryItem] = rawItems.compactMap { entry in
@@ -1065,19 +1068,20 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
                 items[index] = EPUBImageGalleryItem(
                     image: clickedImage, src: existing.src, caption: existing.caption
                 )
-                presentImageGallery(items: items, initialIndex: index)
+                presentImageGallery(items: items, initialIndex: index, documentHref: docHref)
             } else if let src = body["src"] as? String {
-                Task { [weak self] in
+                imageLoadTask?.cancel()
+                imageLoadTask = Task { [weak self] in
                     guard let self else { return }
-                    let image = await self.loadEmbeddedImage(from: src)
-                    guard !Task.isCancelled else { return }
+                    let image = await self.loadEmbeddedImage(from: src, documentHref: docHref)
+                    guard !Task.isCancelled, self.viewIfLoaded?.window != nil else { return }
                     if let image {
                         var updated = items
                         let existing = updated[index]
                         updated[index] = EPUBImageGalleryItem(
                             image: image, src: existing.src, caption: existing.caption
                         )
-                        self.presentImageGallery(items: updated, initialIndex: index)
+                        self.presentImageGallery(items: updated, initialIndex: index, documentHref: docHref)
                     } else {
                         self.presentImageUnavailableAlert()
                     }
@@ -1088,29 +1092,96 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         if let clickedImage {
             presentImageZoom(clickedImage, caption: caption)
         } else if let src = body["src"] as? String {
-            Task { [weak self] in await self?.openEmbeddedImage(src, caption: caption) }
+            imageLoadTask?.cancel()
+            imageLoadTask = Task { [weak self] in
+                await self?.openEmbeddedImage(src, caption: caption, documentHref: docHref)
+            }
         }
     }
 
-    /// 仅将消息中的本地路径匹配到唯一清单资源并安全读取，绝不直接请求消息 URL。
-    private func loadEmbeddedImage(from src: String) async -> UIImage? {
-        guard let publication, let path = URLComponents(string: src)?.path else { return nil }
-        let matches = publication.resources.filter { link in
-            guard let parts = URLComponents(string: link.href), parts.scheme == nil, parts.host == nil,
-                  BatchImportService.isSafeArchivePath(parts.path) else { return false }
-            return path == parts.path || path.hasSuffix("/" + parts.path)
+    /// 归一化相对归档路径：解析 `.` / `..` 分量并拒绝任何越界路径。
+    nonisolated private static func normalizeArchivePath(_ raw: String) -> String? {
+        var resolved: [Substring] = []
+        for part in raw.split(separator: "/", omittingEmptySubsequences: true) {
+            if part == "." { continue }
+            if part == ".." {
+                guard !resolved.isEmpty else { return nil }
+                resolved.removeLast()
+            } else {
+                resolved.append(part)
+            }
         }
+        let joined = resolved.joined(separator: "/")
+        return joined.isEmpty ? nil : joined
+    }
+
+    /// 优先按精确路径与当前文档相对路径解析书内图片，避免跨目录同名文件冲突。
+    nonisolated static func resolveEmbeddedImageHref(
+        src: String,
+        documentHref: String?,
+        resourceHrefs: [String]
+    ) -> String? {
+        guard !src.isEmpty, let components = URLComponents(string: src) else { return nil }
+        guard let candidate = normalizeArchivePath(components.path) else { return nil }
+        let safeResources: [(raw: String, path: String)] = resourceHrefs.compactMap { href in
+            guard let parts = URLComponents(string: href),
+                  parts.scheme == nil, parts.host == nil,
+                  BatchImportService.isSafeArchivePath(parts.path) else { return nil }
+            return (href, parts.path)
+        }
+        let exact = safeResources.filter { $0.path == candidate }
+        if exact.count == 1 { return exact[0].raw }
+        if let documentHref, !documentHref.isEmpty,
+           let docPath = URLComponents(string: documentHref)?.path {
+            let trimmedDocPath = docPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let docDir = (trimmedDocPath as NSString).deletingLastPathComponent
+            if !docDir.isEmpty {
+                let relativeCandidate = src.hasPrefix("/") ? candidate : (docDir + "/" + candidate)
+                if let normalized = normalizeArchivePath(relativeCandidate) {
+                    let relMatches = safeResources.filter { $0.path == normalized }
+                    if relMatches.count == 1 { return relMatches[0].raw }
+                }
+            }
+            // 若 src 来自 Readium 本地服务带前缀 URL，且 candidate 包含 docDir 同根路径，
+            // 尝试剥离前缀至首个匹配的清单目录。
+            let candidateComponents = candidate.split(separator: "/").map(String.init)
+            if candidateComponents.count > 1 {
+                let dirPrefix = docDir.split(separator: "/").first.map(String.init) ?? ""
+                if !dirPrefix.isEmpty, let idx = candidateComponents.firstIndex(of: dirPrefix) {
+                    let sliced = candidateComponents[idx...].joined(separator: "/")
+                    let slicedMatches = safeResources.filter { $0.path == sliced }
+                    if slicedMatches.count == 1 { return slicedMatches[0].raw }
+                }
+            }
+        }
+        let suffixMatches = safeResources.filter { candidate.hasSuffix("/" + $0.path) }
+        if suffixMatches.count == 1 { return suffixMatches[0].raw }
+        return nil
+    }
+
+    /// 仅将消息中的本地路径匹配到唯一清单资源并安全读取，绝不直接请求消息 URL。
+    private func loadEmbeddedImage(from src: String, documentHref: String? = nil) async -> UIImage? {
+        if src.hasPrefix("data:image/") {
+            guard src.utf8.count <= 22_000_000 else { return nil }
+            return Self.image(fromDataURL: src)
+        }
+        guard let publication else { return nil }
+        guard let href = Self.resolveEmbeddedImageHref(
+            src: src,
+            documentHref: documentHref ?? navigator?.currentLocation?.href.string,
+            resourceHrefs: publication.resources.map(\.href)
+        ), let link = publication.resources.first(where: { $0.href == href }),
+           let resource = publication.get(link) else { return nil }
         let limit: UInt64 = 16 * 1024 * 1024
-        guard matches.count == 1, let link = matches.first, let resource = publication.get(link),
-              case let .success(bytes) = await resource.read(range: 0..<(limit + 1)),
+        guard case let .success(bytes) = await resource.read(range: 0..<(limit + 1)),
               bytes.count <= limit, let image = UIImage(data: bytes),
               self.publication === publication else { return nil }
         return image
     }
 
-    private func openEmbeddedImage(_ src: String, caption: String?) async {
+    private func openEmbeddedImage(_ src: String, caption: String?, documentHref: String? = nil) async {
         guard viewIfLoaded?.window != nil else { return }
-        if let image = await loadEmbeddedImage(from: src) {
+        if let image = await loadEmbeddedImage(from: src, documentHref: documentHref) {
             guard !Task.isCancelled, viewIfLoaded?.window != nil else { return }
             presentImageZoom(image, caption: caption)
         } else {
@@ -1131,14 +1202,18 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate {
         present(viewer, animated: true)
     }
 
-    private func presentImageGallery(items: [EPUBImageGalleryItem], initialIndex: Int) {
+    private func presentImageGallery(
+        items: [EPUBImageGalleryItem],
+        initialIndex: Int,
+        documentHref: String? = nil
+    ) {
         guard viewIfLoaded?.window != nil, presentedViewController == nil else { return }
         let viewer = ImageZoomViewController(
             items: items,
             initialIndex: initialIndex,
             imageLoader: { [weak self] src in
                 guard let self else { return nil }
-                return await self.loadEmbeddedImage(from: src)
+                return await self.loadEmbeddedImage(from: src, documentHref: documentHref)
             }
         )
         present(viewer, animated: true)

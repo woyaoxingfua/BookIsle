@@ -34,7 +34,7 @@ Readium CSS 还附带 [AccessibleDfA 字体许可](../Vendor/Readium/Sources/Nav
 ## EPUB 兼容问题的定位与回归
 
 1. 先确定是原书资源、网页识别、偏好覆盖还是导航定位。记录页面结构、排版模式、主题与视口。用无版权内容的最小合成页面复现，同时准备一个外观相似但应保留原样的反例。
-2. `PublisherLayout.js` 管出版方扩展与分页修补。`PageAnalyzer.js` 识别可见结构、独立背景、混排内容图和展示文字。`Artwork.js` 在符合条件时接管图页。优先在识别层调整判断，避免在阅读菜单或主题代码中重做判断。
+2. `PageAnalyzer.js` 识别可见结构、独立背景、混排内容图和展示文字，并集中提供脚注图片与正文图片查询原语。`DuokanCompat.js` 管多看私有扩展、出血缩进、脚注列表与画廊交互。`TypographyEnhance.js` 管通用 CJK 标题护色、主题底纹混合与逆序尾页空白裁剪。`MediaFixer.js` 管暗夜透明黑线图、图片纵横比与宽表格修复（批量先读后写）。`PageCoordinator.js` 负责外部样式表就绪等待、按序执行模块并统一 rAF 防抖调度。`Artwork.js` 在符合条件时接管独立图页。优先在识别层调整判断，避免在阅读菜单或主题代码中重做判断。
 3. `EPUBProseStyle.layoutScript` 与 `runtimeApplyScript` 为每个可重排资源选择一种文字策略，`StyleEngine.js` 负责运行期原地切换与撤销。纯净模式优先，其次按预设选择正文样式或原书字体覆盖。无须覆盖时保留原样。`ReaderBridge.js` 负责简繁转换、脚注与图片交互。
 4. 在仓库根目录执行 `python scripts/check_epub_layout.py`。需要已有 Python 3.10+、Playwright 与 WebKit。该脚本禁用网络，覆盖脚本层的主题、视口和页面结构组合。再在 Mac 执行 `LocalReaderTests/EPUBTypographyTests` 验证真实 Swift 注入、WKWebView 和 Readium。最终按工程规范跑完整回归。
 5. 识别有边界。多图、可见图注、交互元素和复杂背景优先保留原布局。纯净模式按语义和实际尺寸区分内容与装饰，不能可靠还原所有 CSS 绘图。不要仅凭单本书的截图扩大覆盖范围。

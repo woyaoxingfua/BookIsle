@@ -96,5 +96,44 @@
     for (const el of labels) el.setAttribute('data-lr-display-text', '');
   }
 
-  window.__lrPageAnalyzer = Object.freeze({ hasTextOutsideArtwork, markDisplayText, displayed, standaloneBackground, markContentBackgrounds });
+  // 统一识别脚注图标，供图片分析与点击交互复用。
+  function isFootnoteImage(img) {
+    if (!img || !img.closest) return false;
+    try {
+      if (img.closest('a.duokan-footnote')) return true;
+      if (img.closest('a[role~="doc-noteref"]')) return true;
+      try {
+        if (img.closest('a[*|type~="noteref"]')) return true;
+      } catch (_) {}
+    } catch (_) {}
+    return false;
+  }
+
+  // 返回正文内容图片；命名空间选择器异常时降级选择器并过滤脚注图标。
+  function queryContentImages(root) {
+    if (!root) return [];
+    let images;
+    try {
+      images = root.querySelectorAll(
+        'img:not(a.duokan-footnote img, a[role~="doc-noteref"] img, a[*|type~="noteref"] img)');
+    } catch (_) {
+      try {
+        images = root.querySelectorAll(
+          'img:not(a.duokan-footnote img, a[role~="doc-noteref"] img)');
+      } catch (_) {
+        images = root.querySelectorAll('img');
+      }
+    }
+    return Array.from(images).filter(img => !isFootnoteImage(img));
+  }
+
+  window.__lrPageAnalyzer = Object.freeze({
+    hasTextOutsideArtwork,
+    markDisplayText,
+    displayed,
+    standaloneBackground,
+    markContentBackgrounds,
+    isFootnoteImage,
+    queryContentImages
+  });
 })();

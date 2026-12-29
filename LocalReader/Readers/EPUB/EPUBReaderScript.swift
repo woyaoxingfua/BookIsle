@@ -8,7 +8,12 @@ enum EPUBReaderScript {
     static let messageHandlerName = "localReaderBridge"
 
     /// Interpret publisher extensions without modifying the source archive or replacing text nodes.
-    static let publisherLayout = load("PublisherLayout")
+    static let publisherLayout = [
+        load("DuokanCompat"),
+        load("TypographyEnhance"),
+        load("MediaFixer"),
+        load("PageCoordinator")
+    ].joined(separator: "\n")
 
     /// Hot-swappable typography stylesheet owner shared by all spreads.
     static let styleEngine = load("StyleEngine")

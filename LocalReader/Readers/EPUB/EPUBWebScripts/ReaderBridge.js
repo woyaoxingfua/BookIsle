@@ -184,6 +184,10 @@
     }
   }
   function __lrIsFootnoteImage(img) {
+    var analyzer = window.__lrPageAnalyzer;
+    if (analyzer && typeof analyzer.isFootnoteImage === 'function') {
+      return analyzer.isFootnoteImage(img);
+    }
     try {
       if (img.closest('a.duokan-footnote')) { return true; }
       if (img.closest('a[role~="doc-noteref"]')) { return true; }
@@ -239,6 +243,20 @@
       var width = image.naturalWidth || image.width || 0;
       var height = image.naturalHeight || image.height || 0;
       if (width < 48 || height < 48) { return null; }
+      var src = image.currentSrc || image.src || '';
+      var alt = image.getAttribute('alt') || '';
+      var docHref = location.href || '';
+      if (src.indexOf('data:image/') === 0) {
+        return { type: 'image', dataURL: src, src: src, documentHref: docHref, alt: alt };
+      }
+      try {
+        var url = new URL(src, document.baseURI);
+        if (url.protocol !== 'data:' && url.protocol !== 'blob:' &&
+            url.protocol === location.protocol && url.host === location.host) {
+          // 同源书内图片交给原生侧按路径无损读取，跳过 Canvas 同步重编码。
+          return { type: 'image', dataURL: '', src: src, documentHref: docHref, alt: alt };
+        }
+      } catch (e) {}
       var maxSide = 1800;
       var scale = Math.min(1, maxSide / Math.max(width, height));
       var canvasWidth = Math.max(1, Math.round(width * scale));
@@ -255,9 +273,9 @@
         context.fillRect(0, 0, canvasWidth, canvasHeight);
         data = canvas.toDataURL('image/jpeg', 0.88);
       }
-      return { type: 'image', dataURL: data, src: image.currentSrc || image.src || '', alt: image.getAttribute('alt') || '' };
+      return { type: 'image', dataURL: data, src: src, documentHref: docHref, alt: alt };
     } catch (e) {
-      return { type: 'image', dataURL: '', src: image.currentSrc || image.src || '', alt: image.getAttribute('alt') || '' };
+      return { type: 'image', dataURL: '', src: image.currentSrc || image.src || '', documentHref: location.href || '', alt: image.getAttribute('alt') || '' };
     }
   }
   document.addEventListener('click', function(event) {
@@ -303,8 +321,12 @@
     }
   }, true);
 
+  var __lrLastReadyHref = '';
   function __lrReady() {
-    __lrPost({ type: 'ready', href: location.href || '', title: document.title || '' });
+    var href = location.href || '';
+    if (href === __lrLastReadyHref && __lrLastReadyHref !== '') { return; }
+    __lrLastReadyHref = href;
+    __lrPost({ type: 'ready', href: href, title: document.title || '' });
   }
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', __lrReady);
@@ -312,7 +334,6 @@
     __lrReady();
   }
   window.addEventListener('load', __lrReady, { once: true });
-  setTimeout(__lrReady, 250);
   try {
     if (__lrInitialMode !== 'none') { window.__lrApplyVariant(__lrInitialMode); }
   } catch (e) {}

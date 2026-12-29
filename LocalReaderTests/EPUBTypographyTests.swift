@@ -1659,6 +1659,118 @@ final class EPUBTypographyTests: XCTestCase {
         XCTAssertTrue(layout.contains(#"body:not([data-lr-art]) img[data-lr-aspect-fix] { height:auto !important; }"#))
     }
 
+    func testEmbeddedImagePathResolutionHandlesDuplicateBasenames() {
+        let duplicates = ["ch1/images/1.png", "ch2/images/1.png", "OEBPS/images/cover.png"]
+        XCTAssertEqual(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "OEBPS/images/cover.png", documentHref: nil, resourceHrefs: duplicates),
+            "OEBPS/images/cover.png"
+        )
+        XCTAssertEqual(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "images/1.png", documentHref: "ch1/chapter.xhtml", resourceHrefs: duplicates),
+            "ch1/images/1.png"
+        )
+        XCTAssertEqual(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "images/1.png", documentHref: "lrbook://book/ch2/chapter.xhtml", resourceHrefs: duplicates),
+            "ch2/images/1.png"
+        )
+        XCTAssertEqual(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "local/book/OEBPS/images/cover.png",
+                documentHref: "OEBPS/chapter.xhtml",
+                resourceHrefs: ["OEBPS/images/cover.png"]),
+            "OEBPS/images/cover.png"
+        )
+        XCTAssertEqual(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "local/OEBPS/images/cover.png",
+                documentHref: nil,
+                resourceHrefs: ["OEBPS/images/cover.png"]),
+            "OEBPS/images/cover.png"
+        )
+        XCTAssertEqual(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "ch1/../images/1.png",
+                documentHref: "ch1/chapter.xhtml",
+                resourceHrefs: ["images/1.png"]),
+            "images/1.png"
+        )
+
+        XCTAssertNil(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "images/1.png",
+                documentHref: nil,
+                resourceHrefs: ["ch1/images/1.png", "ch2/images/1.png"])
+        )
+        XCTAssertNil(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "../secret.png",
+                documentHref: "ch1/chapter.xhtml",
+                resourceHrefs: ["secret.png"])
+        )
+        XCTAssertNil(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "ch1/../../secret.png",
+                documentHref: "ch1/chapter.xhtml",
+                resourceHrefs: ["secret.png"])
+        )
+        XCTAssertNil(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "/../secret.png",
+                documentHref: nil,
+                resourceHrefs: ["secret.png"])
+        )
+        XCTAssertNil(
+            EPUBReaderViewController.resolveEmbeddedImageHref(
+                src: "../evil.png",
+                documentHref: nil,
+                resourceHrefs: ["../evil.png"])
+        )
+    }
+
+    @MainActor
+    func testSplitPipelineMediaFixerAndTailTrimInWKWebView() async throws {
+        let image = pngDataURI(width: 400, height: 200)
+        let longCell = Array(repeating: "超长表格内容", count: 24).joined()
+        let web = try await loadTestPage("""
+        <!doctype html><html lang="zh"><head>
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <style>
+        body { margin: 0; padding: 0 20px; }
+        .banner { duokan-bleed: lefttopright; margin-top: -2em; }
+        #distorted { width: 300px; height: 600px; }
+        td { white-space: nowrap; }
+        </style></head>
+        <body>
+        <div class="banner">卷首</div>
+        <p>正文内容，保持文字页识别。</p>
+        <img id="distorted" src="\(image)" alt="变形插图">
+        <p>更多正文内容。</p>
+        <table id="wide"><tbody><tr><td>\(longCell)</td></tr></tbody></table>
+        </body></html>
+        """)
+        let script = """
+        (() => {
+          const banner = document.querySelector('.banner');
+          const rect = banner.getBoundingClientRect();
+          const img = document.querySelector('#distorted');
+          const table = document.querySelector('#wide');
+          return [
+            String(banner.hasAttribute('data-lr-special')),
+            String(rect.left),
+            String(Math.round(rect.width)),
+            String(img.hasAttribute('data-lr-aspect-fix')),
+            String(table.hasAttribute('data-lr-wide-table'))
+          ];
+        })()
+        """
+        let expected = ["true", "0", "390", "true", "true"]
+        let result = try await waitForJavaScript(web, script) { $0 == expected }
+        XCTAssertEqual(result, expected)
+    }
+
     @MainActor
     func testImageZoomViewControllerGalleryInitializationAndClamping() {
         let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).image { context in

@@ -62,7 +62,7 @@ STANDALONE = {"simple", "nested", "hidden", "late"}
 
 def load_scripts():
     parts = [(SCRIPTS / f"{name}.js").read_text(encoding="utf-8")
-             for name in ("PublisherLayout", "PageAnalyzer", "Artwork")]
+             for name in ("PageAnalyzer", "DuokanCompat", "TypographyEnhance", "MediaFixer", "PageCoordinator", "Artwork")]
     return "\n;\n".join(parts).replace("__LR_VARIANTS__", "[]").replace("__LR_FILL__", "true")
 
 
@@ -122,7 +122,7 @@ def check(page, scripts, theme, case):
 
 def style_scripts():
     parts = [(SCRIPTS / f"{name}.js").read_text(encoding="utf-8")
-             for name in ("PublisherLayout", "PageAnalyzer", "StyleEngine", "Artwork")]
+             for name in ("PageAnalyzer", "DuokanCompat", "TypographyEnhance", "MediaFixer", "PageCoordinator", "StyleEngine", "Artwork")]
     return "\n;\n".join(parts).replace("__LR_VARIANTS__", "[]").replace("__LR_FILL__", "true")
 
 
@@ -266,7 +266,7 @@ def check_artwork_state_event(page):
     artwork = (SCRIPTS / "Artwork.js").read_text(encoding="utf-8") \
         .replace("__LR_VARIANTS__", "[]").replace("__LR_FILL__", "true")
     parts = [(SCRIPTS / f"{name}.js").read_text(encoding="utf-8")
-             for name in ("PublisherLayout", "PageAnalyzer", "StyleEngine")]
+             for name in ("PageAnalyzer", "DuokanCompat", "TypographyEnhance", "MediaFixer", "PageCoordinator", "StyleEngine")]
     scripts = "\n;\n".join(parts)
     html = f"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
     <style>body {{ margin: 0 }}</style>
@@ -309,6 +309,125 @@ def check_artwork_state_event(page):
     assert state["hasStyle"] is False and state["pureHandle"] is False, state
 
 
+def check_tail_trim_and_media_fixer(page):
+    scripts = load_scripts()
+
+    def load_fixture(body, head_style="", pre_script=""):
+        html = f"""<!doctype html><html lang="zh" style="--USER__appearance:readium-night-on;--USER__backgroundColor:#181818">
+        <head><meta charset="utf-8"><style>body {{ margin: 0 }} {head_style}</style></head>
+        <body>{body}{pre_script}<script>document.currentScript.remove();
+        {scripts}
+        </script></body></html>"""
+        page.goto(data_uri("text/html", html.encode()))
+        page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))")
+
+    long_cell = "超长表格内容" * 24
+    load_fixture(
+        f'<p>正文内容</p><table id="wide"><tbody><tr><td>{long_cell}</td></tr></tbody></table>',
+        head_style="body{padding:0 16px} td{white-space:nowrap}"
+    )
+    page.wait_for_function("document.querySelector('#wide').hasAttribute('data-lr-wide-table')", timeout=3000)
+
+    load_fixture(
+        f'<p>正文内容，用于确保页面不被识别为独立插图页。</p>'
+        f'<img id="distorted" src="{IMAGE}" alt="变形插图"><p>更多正文内容。</p>',
+        head_style="body{padding:0 16px} #distorted{width:300px;height:200px}"
+    )
+    page.wait_for_function("document.querySelector('#distorted').hasAttribute('data-lr-aspect-fix')", timeout=3000)
+
+    ink_script = """<img id="ink" alt=""><script>
+    (() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 64;
+      canvas.height = 64;
+      const context = canvas.getContext('2d');
+      context.strokeStyle = '#000000';
+      context.lineWidth = 6;
+      context.beginPath();
+      context.moveTo(4, 4);
+      context.lineTo(60, 60);
+      context.stroke();
+      document.getElementById('ink').src = canvas.toDataURL('image/png');
+      document.currentScript.remove();
+    })();
+    </script>"""
+    load_fixture('<p>正文内容，保持文字页识别并验证透明黑线图检测。</p>', pre_script=ink_script)
+    page.wait_for_function("document.querySelector('#ink').hasAttribute('data-lr-dark-ink')", timeout=5000)
+
+    trim_style = (
+        ":root { width: 390px; height: 300px; column-width: 390px; column-gap: 0; column-fill: auto; }\n"
+        "body { margin: 0; }\n"
+        "p { margin: 0; height: 300px; font-size: 16px; line-height: 20px; }\n"
+        "hr { margin: 0; border: 0; border-top: 1px solid #333; }\n"
+    )
+    load_fixture('<p>正文内容</p><hr id="rule">', head_style=trim_style)
+    page.wait_for_function("document.querySelector('#rule').hasAttribute('data-lr-tail-trim')", timeout=3000)
+    trimmed = page.evaluate("""() => {
+        const hr = document.querySelector('#rule'), root = document.documentElement;
+        return [hr.hasAttribute('data-lr-tail-trim'), getComputedStyle(hr).display,
+                root.scrollWidth <= root.clientWidth + 1];
+    }""")
+    assert trimmed == [True, "none", True], trimmed
+
+    real_style = (
+        ":root { width: 390px; height: 300px; column-width: 390px; column-gap: 0; column-fill: auto; }\n"
+        "body { margin: 0; }\n"
+        "p { margin: 0; font-size: 16px; line-height: 20px; }\n"
+        ".first { height: 300px; }\n"
+        ".second { height: 220px; }\n"
+        "hr { margin: 0; border: 0; border-top: 1px solid #333; }\n"
+    )
+    load_fixture(
+        '<p class="first">第一页正文内容</p><p class="second" id="real">第二页真实文字</p><hr id="rule">',
+        head_style=real_style
+    )
+    page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r())))")
+    real_state = page.evaluate("""() => {
+        const hr = document.querySelector('#rule');
+        return [hr.hasAttribute('data-lr-tail-trim'), document.querySelector('#real').textContent.trim()];
+    }""")
+    assert real_state == [False, "第二页真实文字"], real_state
+
+
+def check_reader_bridge_image_and_ready_dedupe(page):
+    analyzer = (SCRIPTS / "PageAnalyzer.js").read_text(encoding="utf-8")
+    bridge = (SCRIPTS / "ReaderBridge.js").read_text(encoding="utf-8") \
+        .replace("/*__LR_RUNTIME__*/", "var __lrS2T='',__lrT2S='',__lrPhrases=[];") \
+        .replace("__LR_MODE__", "none")
+    scripts = analyzer + "\n;\n" + bridge
+    html = f"""<!doctype html><html lang="zh"><head><meta charset="utf-8">
+    <script>
+    window.__lrMessages = [];
+    window.webkit = {{ messageHandlers: {{ localReaderBridge: {{
+        postMessage: m => window.__lrMessages.push(m)
+    }} }} }};
+    </script></head>
+    <body>
+    <p>正文内容，用于验证图片画廊与就绪消息去重。</p>
+    <img id="pic" src="{IMAGE}" alt="示例图">
+    <script>document.currentScript.remove();
+    {scripts}
+    </script></body></html>"""
+    page.goto(data_uri("text/html", html.encode()))
+    page.wait_for_function(
+        "document.querySelector('#pic').complete && document.querySelector('#pic').naturalWidth > 0",
+        timeout=3000
+    )
+    ready = page.evaluate("() => window.__lrMessages.filter(m => m && m.type === 'ready').length")
+    assert ready == 1, ready
+    page.evaluate("() => new Promise(r => setTimeout(r, 350))")
+    ready_after = page.evaluate("() => window.__lrMessages.filter(m => m && m.type === 'ready').length")
+    assert ready_after == 1, ready_after
+
+    page.evaluate("() => document.querySelector('#pic').click()")
+    message = page.evaluate("() => window.__lrMessages.find(m => m && m.type === 'image') || null")
+    assert message is not None, "点击正文图片后应发送 image 消息"
+    assert message.get("dataURL") == IMAGE, "data:image 图片应直接传递原始 dataURL"
+    assert message.get("documentHref"), message
+    items = message.get("items") or []
+    assert items and items[0].get("src") == IMAGE and message.get("index") == 0, message
+
+
 def main():
     scripts = load_scripts()
     errors = []
@@ -328,7 +447,8 @@ def main():
             except Exception as exc:
                 raise RuntimeError(f"{width}x{height} {theme} {case}: {exc}") from exc
             passed += 1
-        for test in (check_style_engine_hot_swap, check_artwork_state_event):
+        for test in (check_style_engine_hot_swap, check_artwork_state_event,
+                     check_tail_trim_and_media_fixer, check_reader_bridge_image_and_ready_dedupe):
             page.set_viewport_size({"width": 390, "height": 800})
             try:
                 test(page)
