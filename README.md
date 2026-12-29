@@ -114,3 +114,5 @@ bash scripts/package_unsigned_ipa.sh
 书屿的原创代码和文档采用 [MIT + NO CLAUDE（MITNC-1.0）](LICENSE)。许可条款排除了 Anthropic 及条款中定义的相关方。请在使用或分发前阅读完整条款。
 
 [第三方组件](docs/DEPENDENCIES.md) 各自保留原许可证。
+
+开发与评审请先阅读[工程规范](docs/ENGINEERING.md)。
