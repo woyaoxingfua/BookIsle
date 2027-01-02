@@ -561,7 +561,12 @@ private struct InBookSearchPanel: View {
     }
 
     private func runSearch() {
-        search.start(query, books: [book], environment: env, publication: center.searchPublication)
+        guard let url = try? env.readerFileURL(for: book) else {
+            env.alertMessage = "无法读取当前书籍。"
+            return
+        }
+        let reader = OpenSearchBook(file: url, epub: center.searchPublication, pdf: center.searchPDF)
+        search.start(query, books: [book], environment: env, reader: reader)
     }
 }
 

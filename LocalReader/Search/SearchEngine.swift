@@ -1,13 +1,20 @@
-import ReadiumShared
 import Foundation
+import ReadiumShared
 
-/// Immutable input for one scan. No reader views or database handles in the matcher.
+/// Only the live reader supplies these resources. Never retain a password for search.
+struct OpenSearchBook {
+    let file: URL
+    let epub: Publication?
+    let pdf: PDFDocumentWorker?
+}
+
+/// One scan has no dependency on a reader view or database handle.
 struct SearchDocument {
     let book: Book
     let url: URL
     let chapters: [TXTChapter]
     let index: TXTBlockIndex?
-    var publication: Publication?
+    var reader: OpenSearchBook?
 
     init(book: Book, url: URL, chapters: [TXTChapter] = [], index: TXTBlockIndex? = nil) {
         self.book = book
@@ -17,15 +24,20 @@ struct SearchDocument {
     }
 }
 
-extension AppDatabase {
-    func searchDocument(for book: Book, url: URL) throws -> SearchDocument {
-        guard book.format == .txt else { return SearchDocument(book: book, url: url) }
-        return try SearchDocument(book: book, url: url, chapters: chapters(bookId: book.id),
-                                  index: txtIndex(bookId: book.id))
-    }
-}
-
 enum SearchEngine {
+    /// Only the active, visible shelf participates; no database access while typing.
+    static func metadata(_ books: [Book], query: String) -> [SearchHit] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return [] }
+        return books.compactMap { book in
+            let titleMatches = book.title.localizedStandardContains(term)
+            guard titleMatches || book.author.localizedStandardContains(term) else { return nil }
+            return SearchHit(id: "title-\(book.id)", bookId: book.id, bookTitle: book.title,
+                             format: book.format, title: "书名 / 作者",
+                             snippet: titleMatches ? book.title : book.author, locator: nil)
+        }
+    }
+
     struct Outcome {
         let count: Int
         let hasText: Bool
@@ -73,9 +85,9 @@ enum SearchEngine {
             try await TXTSearchSource(source: source, chapters: document.chapters)
                 .scan(matcher: matcher, limit: limit, emit: emit)
         case .pdf:
-            readable = try await PDFSearchSource.scan(url: document.url, visit: visit)
+            readable = try await PDFSearchSource.scan(url: document.url, opened: document.reader?.pdf, visit: visit)
         case .epub:
-            readable = try await EPUBSearchSource.scan(url: document.url, opened: document.publication, visit: visit)
+            readable = try await EPUBSearchSource.scan(url: document.url, opened: document.reader?.epub, visit: visit)
         }
         try Task.checkCancellation()
         if !pending.isEmpty { try await receive(pending) }

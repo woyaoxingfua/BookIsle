@@ -236,7 +236,7 @@ final class LibraryStorageTests: XCTestCase {
     }
 
     @MainActor
-    func testExplicitSearchIndexRebuildPreservesSearchResults() async throws {
+    func testCompactionPreservesSourceSearch() async throws {
         let p = try makePaths()
         let store = try PrivateVaultStore(paths: p, key: SymmetricKey(size: .bits256))
         let env = AppEnvironment(paths: p, privateVaultStore: store)
@@ -245,24 +245,25 @@ final class LibraryStorageTests: XCTestCase {
         _ = try await BookImporter(paths: p, database: env.database).importFile(at: src)
         env.reloadBooks()
 
-        let before = try env.database.searchContent(query: "星际灯塔")
+        let before = try await env.scanBooks("星际灯塔")
         XCTAssertEqual(before.count, 1)
 
-        let rebuiltNormal = await env.rebuildSearchIndex()
-        XCTAssertNotNil(rebuiltNormal)
-        XCTAssertGreaterThan(rebuiltNormal ?? 0, 0)
-        XCTAssertEqual(try env.database.searchContent(query: "星际灯塔").count, 1)
+        let compacted = await env.compactDatabase()
+        XCTAssertTrue(compacted)
+        let found = try await env.scanBooks("星际灯塔")
+        XCTAssertEqual(found.count, 1)
 
         let bookId = try XCTUnwrap(env.books.first?.id)
         try env.enterPrivateVault()
         let moved = await env.batchMoveBooksToPrivate(ids: [bookId])
         XCTAssertTrue(moved)
-        XCTAssertEqual(try env.database.searchContent(query: "星际灯塔").count, 1)
+        let afterMove = try await env.scanBooks("星际灯塔")
+        XCTAssertEqual(afterMove.count, 1)
 
-        let rebuiltVault = await env.rebuildSearchIndex()
-        XCTAssertNotNil(rebuiltVault)
-        XCTAssertGreaterThan(rebuiltVault ?? 0, 0)
-        XCTAssertEqual(try env.database.searchContent(query: "星际灯塔").count, 1)
+        let compactedVault = await env.compactDatabase()
+        XCTAssertTrue(compactedVault)
+        let afterVaultCompaction = try await env.scanBooks("星际灯塔")
+        XCTAssertEqual(afterVaultCompaction.count, 1)
         env.lockPrivateVault()
     }
 }

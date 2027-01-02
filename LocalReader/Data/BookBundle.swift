@@ -35,23 +35,14 @@ struct StoredHighlight: Codable {
     let updatedAt: Date
 }
 
-struct StoredSearchSegment: Codable {
-    let segmentIndex: Int
-    let title: String
-    let text: String
-    let locatorData: Data
-}
-
 struct BookBundle: Codable {
     let book: Book
     let chapters: [TXTChapter]
     let progress: StoredProgress?
     let bookmarks: [StoredBookmark]
     let highlights: [StoredHighlight]
-    let segments: [StoredSearchSegment]
     var txtIndexData: Data?
     var tags: [String]? = nil
     var chapterRule: Data? = nil
-    var indexEnabled: Bool? = nil
     var privateRules: [TXTRenderRule]? = nil
 }

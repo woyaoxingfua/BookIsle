@@ -73,7 +73,9 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
     private var originalCropBoxes: [ObjectIdentifier: CGRect] = [:]
     private var appliedAutoCrop = false
     private var cropTask: Task<Void, Never>?
-    private var cropWorker: PDFCropWorker?
+    private var documentWorker: PDFDocumentWorker? {
+        didSet { center.searchPDF = documentWorker }
+    }
     private var reflowMapping: SanitizedTXT?
     private var didPromptForPassword = false
     private var highlights: [Highlight] = []
@@ -431,7 +433,7 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
             let password = alert?.textFields?.first?.text ?? ""
             switch PDFUnlockService.unlock(locked, password: password) {
             case .unlocked, .alreadyUnlocked:
-                self.cropWorker = PDFCropWorker(url: self.fileURL, password: password)
+                self.documentWorker = PDFDocumentWorker(url: self.fileURL, password: password)
                 self.install(document: locked)
             case .wrongPassword:
                 DispatchQueue.main.async {
@@ -689,13 +691,13 @@ final class PDFReaderViewController: UIViewController, UIGestureRecognizerDelega
             let url = fileURL, count = document.pageCount
             let current = pdfView.currentPage.map { document.index(for: $0) } ?? currentReflowPageIndex
             let start = min(max(0, current), max(0, count - 1))
-            let existing = cropWorker
+            let existing = documentWorker
             cropTask = Task { [weak self, weak document] in
                 let created = await Task.detached(priority: .utility) {
-                    existing ?? PDFCropWorker(url: url, password: nil)
+                    existing ?? PDFDocumentWorker(url: url, password: nil)
                 }.value
                 guard let worker = created, !Task.isCancelled else { return }
-                self?.cropWorker = worker
+                self?.documentWorker = worker
                 for distance in 0..<count {
                     for index in distance == 0 ? [start] : [start + distance, start - distance] {
                         guard !Task.isCancelled else { return }

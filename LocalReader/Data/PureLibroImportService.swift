@@ -730,7 +730,7 @@ enum PureLibroImportService {
                     targetBook = found
                     isExisting = true
                 } else {
-                    targetBook = try await importer.importFile(at: item.stagedFileURL, buildSearchIndex: BookImporter.indexNewBooks)
+                    targetBook = try await importer.importFile(at: item.stagedFileURL)
                     isExisting = false
                     importedBooks += 1
                     if let coverURL = item.customCoverURL {

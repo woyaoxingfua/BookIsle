@@ -197,7 +197,8 @@ final class M2Tests: XCTestCase {
         XCTAssertEqual(restoredEnv.txtRules.chapter, chapterConfig.clamped())
         XCTAssertEqual(restoredEnv.txtRules.globalRenderRules.map(\.pattern), [globalRule.pattern])
         XCTAssertEqual(restoredEnv.txtRules.bookRenderRules["book-1"]?.map(\.pattern), [bookRule.pattern])
-        XCTAssertTrue(try restoredEnv.database.searchContent(query: "不存在的关键词").isEmpty)
+        let found = try await restoredEnv.scanBooks("不存在的关键词")
+        XCTAssertTrue(found.isEmpty)
 
         // Destination library with its own font and rules; a tampered backup
         // (CRC valid, font content corrupt) must fail and preserve everything.
@@ -1203,6 +1204,13 @@ final class M2Tests: XCTestCase {
         XCTAssertEqual(try database.fetchBooks().first?.id, book.id)
         XCTAssertEqual(try BookImporter.sha256Hex(of: storedURL), storedHash)
         XCTAssertEqual(PDFUnlockService.unlock(opened, password: password), .unlocked)
+        let worker = try XCTUnwrap(PDFDocumentWorker(url: storedURL, password: password))
+        var searchDocument = SearchDocument(book: book, url: storedURL)
+        searchDocument.reader = OpenSearchBook(file: storedURL, epub: nil, pdf: worker)
+        let outcome = try await SearchEngine.scan(searchDocument, matcher: SearchMatcher("sample"), limit: 5) { _ in
+            XCTFail("纯图加密 PDF 不应产生文字结果")
+        }
+        XCTAssertFalse(outcome.hasText)
         XCTAssertEqual(try BookImporter.sha256Hex(of: storedURL), storedHash, "解锁只发生在内存中，不修改书库文件")
     }
 

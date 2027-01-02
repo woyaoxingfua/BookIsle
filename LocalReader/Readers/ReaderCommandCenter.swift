@@ -51,6 +51,7 @@ final class ReaderCommandCenter: ObservableObject {
     @Published var epubIsFixedLayout: Bool?
     @Published var epubReturnLocation: ReadingLocator?
     weak var searchPublication: Publication?
+    weak var searchPDF: PDFDocumentWorker?
     var returnFromEPUBJump: (() -> Void)?
     @Published var epubSectionPage: String?
     @Published var epubShowsArtwork = false

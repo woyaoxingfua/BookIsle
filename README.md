@@ -52,12 +52,12 @@
 
 - **书架**　网格、封面墙、列表和极简布局可切换。按格式、状态或标签筛选，把同一系列加入合集。
 - **封面**　内置 8 种样式和 12 套配色。程序生成的封面随系统外观切换，也可选择自己的图片。
-- **搜索**　在书架查书名、作者和已建立索引的正文。从搜索结果可以直接跳到书里。
+- **搜索**　书架先查书名和作者，点「在全部书籍正文中搜索」后逐本查找。书内可直接查原文，支持边搜边看、停止和跳转。
 - **笔记与统计**　集中查看划线和笔记，导出 Markdown。按月查看阅读时长、目标和阅读热力图。
 
 | 列表多选 | 更换封面 | 书库空间 |
 | :---: | :---: | :---: |
-| ![选择多本书进行整理](docs/screenshots/shelf-list.png) | ![程序化封面编辑器](docs/screenshots/cover-editor.png) | ![原件、封面和索引空间用量](docs/screenshots/storage.png) |
+| ![选择多本书进行整理](docs/screenshots/shelf-list.png) | ![程序化封面编辑器](docs/screenshots/cover-editor.png) | ![原件、封面和数据库空间用量](docs/screenshots/storage.png) |
 
 <details>
 <summary>查看 8 种封面的日间与夜间效果</summary>

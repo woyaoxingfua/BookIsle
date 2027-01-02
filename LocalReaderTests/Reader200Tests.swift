@@ -35,7 +35,7 @@ final class Reader200Tests: XCTestCase {
             fileHash: "h1", fileName: "b1.txt", fileSize: 100,
             coverPath: nil, addedAt: Date(), lastOpenedAt: nil, progression: 0.2
         )
-        try db.insertImportedBook(book: book, chapters: [], segments: [])
+        try db.insertImportedBook(book: book, chapters: [])
         let locator = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 0, progression: 0.2, absoluteUTF16: 0))
         try db.addBookmark(Bookmark(bookId: "b1", locator: locator, title: "第一章", excerpt: "书签摘录"))
         try db.addHighlight(

@@ -50,7 +50,7 @@ final class TXTAbsoluteLocatorTests: XCTestCase {
         XCTAssertEqual(resolver.resolve(highlight: other), .needsConfirmation(.unverifiedHighlight))
     }
 
-    func testNewAndLegacySegmentHitsUseOriginalUTF16AcrossFTSAndLike() throws {
+    func testSourceHitsUseOriginalUTF16ForShortAndLongQueries() async throws {
         let input = "作者：测试\r\n第一章 起点\r\n甲😀乙\r\n第二章 长文\r\n" +
             String(repeating: "长", count: 910) + "😀星河样本。星河样本。"
         let parsed = try TXTParser.parse(data: Data(input.utf8), fileName: "测试.txt")
@@ -64,22 +64,15 @@ final class TXTAbsoluteLocatorTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: url) }
         let db = try AppDatabase(url: url.appendingPathComponent("test.sqlite"))
         defer { try? db.close() }
-        for id in ["legacy", "current"] {
-            let segments = try parsed.segments.map { segment -> SearchSegment in
-                let origin = try txt(segment.locator)
-                XCTAssertEqual(origin.currentAbsoluteUTF16,
-                               parsed.chapters[origin.chapterIndex].startUTF16 + origin.utf16Offset)
-                guard id == "legacy" else { return segment }
-                let old = TXTLocator(chapterIndex: origin.chapterIndex, utf16Offset: origin.utf16Offset,
-                                     progression: origin.progression)
-                return SearchSegment(title: segment.title, text: segment.text, locator: .txt(old))
-            }
+        for id in ["utf8", "utf16"] {
             let book = Book(id: id, title: id, author: "", format: .txt, fileHash: id, fileName: id + ".txt",
                             fileSize: Int64(input.utf8.count), coverPath: nil, addedAt: Date(),
                             lastOpenedAt: nil, progression: 0)
-            try db.insertImportedBook(book: book, chapters: parsed.chapters, segments: segments)
+            try db.insertImportedBook(book: book, chapters: parsed.chapters)
+            let file = url.appendingPathComponent(book.fileName)
+            try XCTUnwrap(input.data(using: id == "utf8" ? .utf8 : .utf16)).write(to: file)
             for term in ["星河", "星河样本"] {
-                let hits = try db.searchContent(query: term, bookId: id)
+                let hits = try await db.scanFile(file, book: book, query: term)
                 XCTAssertEqual(hits.count, 2)
                 for (hit, offset) in zip(hits, expected) {
                     let match = try txt(hit.locator)
@@ -87,7 +80,7 @@ final class TXTAbsoluteLocatorTests: XCTestCase {
                     XCTAssertEqual(match.utf16Offset, offset - chapter.startUTF16)
                     XCTAssertEqual(match.progression, Double(offset) / Double(text.length))
                 }
-                let limited = try db.searchContent(query: term, bookId: id, limit: 1)
+                let limited = try await db.scanFile(file, book: book, query: term, limit: 1)
                 XCTAssertEqual(limited.count, 1)
             }
             let saved = ReadingLocator.txt(TXTLocator(chapterIndex: chapter.index, utf16Offset: 0,
@@ -96,7 +89,8 @@ final class TXTAbsoluteLocatorTests: XCTestCase {
             try db.addBookmark(Bookmark(bookId: id, locator: saved, title: "末页"))
             XCTAssertEqual(try db.loadProgress(bookId: id)?.locator, saved)
             XCTAssertEqual(try db.bookmarks(bookId: id).first?.locator, saved)
-            let first = try XCTUnwrap(try db.searchContent(query: "星河", bookId: id).first?.locator)
+            let found = try await db.scanFile(file, book: book, query: "星河")
+            let first = try XCTUnwrap(found.first?.locator)
             try db.addHighlight(Highlight(bookId: id, locator: first, quote: "星河",
                                           txtRangeStart: expected[0], txtRangeEnd: expected[0] + 2))
             XCTAssertEqual(try db.highlights(bookId: id).first?.locator, first)

@@ -8,11 +8,8 @@ struct LibraryStorageView: View {
     @State private var cleanupPreview: LibraryCleanup.Preview?
     @State private var refresh = 0
     @State private var failed = false
-    @AppStorage("autoIndexSearchOnImport") private var autoIndexSearchOnImport = true
     @State private var showCleanupConfirm = false
-    @State private var showRebuildConfirm = false
-    @State private var showClearIndexConfirm = false
-    @State private var segmentCount = 0
+    @State private var showCompactConfirm = false
     @State private var isActing = false
     @State private var statusMessage: String?
     @State private var selectedDuplicateBook: Book?
@@ -45,7 +42,7 @@ struct LibraryStorageView: View {
                 } header: {
                     Text("分类明细")
                 } footer: {
-                    Text("数据库已包含搜索索引。指向同一文件的多个硬链接只计算一次。")
+                    Text("指向同一文件的多个硬链接只计算一次。")
                 }
                 if report.unreadable + report.excludedLinks + report.duplicates > 0 {
                     Section("未计入") {
@@ -55,7 +52,12 @@ struct LibraryStorageView: View {
                     }
                 }
                 cleanupSection
-                searchIndexSection
+                Section {
+                    Button("压缩数据库") { showCompactConfirm = true }
+                        .disabled(env.isLibraryBusy || isActing)
+                } footer: {
+                    Text("正文搜索直接读取原书。升级后可压缩数据库，回收旧索引留下的空间。")
+                }
                 duplicateBooksSection
                 if let statusMessage {
                     Section {
@@ -92,24 +94,14 @@ struct LibraryStorageView: View {
             Text("仅移除已知、空闲且过期的临时目录，不会影响原书、封面、笔记、字体和数据库。")
         }
         .confirmationDialog(
-            "重建搜索索引",
-            isPresented: $showRebuildConfirm,
+            "压缩数据库",
+            isPresented: $showCompactConfirm,
             titleVisibility: .visible
         ) {
-            Button("立即重建") { performRebuildIndex() }
+            Button("压缩并释放空间", role: .destructive) { performCompaction() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("重建不会修改书籍内容、阅读进度或笔记；若此前已清空，会重新扫描原书生成索引。")
-        }
-        .confirmationDialog(
-            "清除全文搜索索引",
-            isPresented: $showClearIndexConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("清除并释放空间", role: .destructive) { performClearIndex() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("清除后会删除正文全文索引并压缩数据库文件。书籍原件、书名/作者搜索、进度与笔记均不受影响；需要正文搜索时可随时点「重建搜索索引」恢复。")
+            Text("回收旧版搜索索引等留下的空闲空间。请预留足够的临时空间，压缩期间暂时无法操作书库。")
         }
         .task(id: refresh) {
             report = nil
@@ -122,7 +114,6 @@ struct LibraryStorageView: View {
                 guard !Task.isCancelled, sameScope else { return }
                 report = next
                 cleanupPreview = preview
-                segmentCount = env.searchSegmentCount()
             } catch {
                 if !Task.isCancelled && sameScope { failed = true }
             }
@@ -179,28 +170,6 @@ struct LibraryStorageView: View {
             Text("临时文件清理")
         } footer: {
             Text("不会自动删除原书、自定义封面、未提交的更新暂存、数据库或来源不明文件。")
-        }
-    }
-
-    private var searchIndexSection: some View {
-        Section {
-            LabeledContent("正文索引", value: segmentCount == 0 ? "已清空" : "\(segmentCount) 条片段")
-            Toggle("导入新书时自动建立全文索引", isOn: $autoIndexSearchOnImport)
-                .accessibilityIdentifier("storage-auto-index-toggle")
-            Button("重建搜索索引") {
-                showRebuildConfirm = true
-            }
-            .accessibilityIdentifier("storage-rebuild-index")
-            .disabled(env.isLibraryBusy || isActing)
-            Button("清除全文搜索索引（释放空间）", role: .destructive) {
-                showClearIndexConfirm = true
-            }
-            .accessibilityIdentifier("storage-clear-index")
-            .disabled(env.isLibraryBusy || isActing || segmentCount == 0)
-        } header: {
-            Text("搜索索引")
-        } footer: {
-            Text("SQLite trigram 全文索引会保存正文副本，体积可能数倍于原书。清除后书名与作者搜索仍可用，随时可重建恢复。")
         }
     }
 
@@ -271,28 +240,14 @@ struct LibraryStorageView: View {
         }
     }
 
-    private func performClearIndex() {
+    private func performCompaction() {
         guard sameScope, !env.isLibraryBusy, !isActing else { return }
         isActing = true
         statusMessage = nil
         Task {
             defer { isActing = false }
-            if await env.clearSearchIndex(), sameScope {
-                segmentCount = 0
-                statusMessage = "已清除全文搜索索引并压缩数据库空间。"
-                refresh += 1
-            }
-        }
-    }
-
-    private func performRebuildIndex() {
-        guard sameScope, !env.isLibraryBusy, !isActing else { return }
-        isActing = true
-        statusMessage = nil
-        Task {
-            defer { isActing = false }
-            if let count = await env.rebuildSearchIndex(), sameScope {
-                statusMessage = "已重建搜索索引，共 \(count) 条片段。"
+            if await env.compactDatabase(), sameScope {
+                statusMessage = "已压缩数据库。"
                 refresh += 1
             }
         }

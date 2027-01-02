@@ -22,6 +22,13 @@ final class TXTAppendDatabaseTests: XCTestCase {
             try db.validateTXTAppend(book: book, original: original, incoming: data)
         }
 
+        func scan(_ text: String, query: String) async throws -> [SearchHit] {
+            let current = try XCTUnwrap(db.book(id: book.id))
+            let file = url.deletingLastPathComponent().appendingPathComponent(current.fileName)
+            try Data(text.utf8).write(to: file)
+            return try await db.scanFile(file, book: current, query: query)
+        }
+
         func snapshot() throws -> Data {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -51,7 +58,7 @@ final class TXTAppendDatabaseTests: XCTestCase {
             coverPath: "\(hash).jpg", coverRecipe: .generated(hash: hash),
             addedAt: Date(timeIntervalSince1970: 100), lastOpenedAt: nil, progression: 0
         )
-        try db.insertImportedBook(book: book, chapters: chapters ?? parsed.chapters, segments: parsed.segments,
+        try db.insertImportedBook(book: book, chapters: chapters ?? parsed.chapters,
                                   txtIndex: TXTBlockIndex.build(data: bytes, normalized: parsed.text))
         return Fixture(db: db, url: url, book: book, original: bytes, text: parsed.text)
     }
@@ -78,7 +85,7 @@ final class TXTAppendDatabaseTests: XCTestCase {
         XCTAssertEqual(try fixture.snapshot(), before, file: file, line: line)
     }
 
-    func testRebasesAcrossChapterChangesAndKeepsIdentityHistoryAndAnnotations() throws {
+    func testRebasesAcrossChapterChangesAndKeepsIdentityHistoryAndAnnotations() async throws {
         let prefix = String(repeating: "甲", count: 6499) + "\n第二章 雨\n"
         let old = prefix + String(repeating: "乙", count: 10000 - prefix.utf16.count)
         let tail = "\n第三章 晴\n新增检索样本"
@@ -152,25 +159,21 @@ final class TXTAppendDatabaseTests: XCTestCase {
         XCTAssertEqual(try txt(newHighlight.locator).currentAbsoluteUTF16, 5998)
         XCTAssertEqual(try txt(newHighlight.locator).progression, 5998.0 / 12500)
         for query in ["新增检索样本", "检索"] {
-            let match = try XCTUnwrap(db.searchContent(query: query, bookId: id).first)
+            let hits = try await f.scan(new, query: query)
+            let match = try XCTUnwrap(hits.first)
             let location = (new as NSString).range(of: query).location
             XCTAssertEqual(try txt(match.locator).currentAbsoluteUTF16, location)
             XCTAssertEqual(try txt(match.locator).progression, Double(location) / 12500)
         }
-        if db.ftsEnabled {
-            XCTAssertEqual(try ftsCount(f.url, term: "新增检索样本"), 1)
-        }
     }
 
-    func testAppendKeepsClearedIndexOff() throws {
+    func testAppendNeverStoresSearchText() throws {
         let f = try fixture("第一章 春\n山谷里的旧文字")
-        try f.db.clearSearchIndex()
-        let result = try f.apply(Data((f.text + "同章续写").utf8))
-        XCTAssertFalse(try f.db.shouldIndex(result.id))
-        XCTAssertEqual(try f.db.searchSegmentCount(), 0)
+        _ = try f.apply(Data((f.text + "同章续写").utf8))
+        try f.db.assertNoSearchCorpus()
     }
 
-    func testSameChapterDifferentEncodingAndUnreadBookHaveNoInventedProgress() throws {
+    func testSameChapterDifferentEncodingAndUnreadBookHaveNoInventedProgress() async throws {
         let f = try fixture("\u{FEFF}第一章 春\r\n甲😀乙")
         let new = f.text + "同章续写"
         let bytes = Data([0xFF, 0xFE]) + (try XCTUnwrap(new.data(using: .utf16LittleEndian)))
@@ -185,10 +188,11 @@ final class TXTAppendDatabaseTests: XCTestCase {
         XCTAssertEqual(result.txtAppendStartUTF16, f.text.utf16.count)
         XCTAssertEqual(try f.db.chapters(bookId: result.id).last?.endUTF16, new.utf16.count)
         XCTAssertNil(try f.db.txtIndex(bookId: result.id))
-        XCTAssertFalse(try f.db.searchContent(query: "同章续写", bookId: result.id).isEmpty)
+        let hits = try await f.scan(new, query: "同章续写")
+        XCTAssertFalse(hits.isEmpty)
     }
 
-    func testCommitRechecksProgressAndRebuildsIndexAcrossThreshold() throws {
+    func testCommitRechecksProgressAndRebuildsIndexAcrossThreshold() async throws {
         let f = try fixture(String(repeating: "甲", count: 32766) + "\ne")
         let new = f.text + "😀新"
         let incoming = Data(new.utf8)
@@ -207,7 +211,8 @@ final class TXTAppendDatabaseTests: XCTestCase {
         let index = try XCTUnwrap(f.db.txtIndex(bookId: result.id))
         XCTAssertTrue(index.valid(for: incoming.count))
         XCTAssertEqual(index.cuts.last?.utf16, new.utf16.count)
-        let hit = try XCTUnwrap(f.db.searchContent(query: "新").first)
+        let hits = try await f.scan(new, query: "新")
+        let hit = try XCTUnwrap(hits.first)
         XCTAssertEqual(try txt(hit.locator).currentAbsoluteUTF16, position + 3)
     }
 
@@ -241,7 +246,7 @@ final class TXTAppendDatabaseTests: XCTestCase {
         let duplicate = Book(id: "other", title: "其他书", author: "", format: .txt, fileHash: hash,
                              fileName: "other.txt", fileSize: Int64(incoming.count), coverPath: nil,
                              addedAt: Date(), lastOpenedAt: nil, progression: 0)
-        try f.db.insertImportedBook(book: duplicate, chapters: [], segments: [])
+        try f.db.insertImportedBook(book: duplicate, chapters: [])
         try verifyFailure(f, incoming, .duplicate)
         try f.db.deleteBook(id: duplicate.id)
         XCTAssertThrowsError(try f.db.applyTXTAppend(
@@ -256,7 +261,7 @@ final class TXTAppendDatabaseTests: XCTestCase {
         try verifyFailure(f, Data((f.text + "另一份续写").utf8), .staleBook)
     }
 
-    func testLateSearchInsertFailureRollsBackBookProgressAnnotationsAndFTS() throws {
+    func testLateChapterInsertFailureRollsBackBookProgressAndAnnotations() async throws {
         let f = try fixture("第一章 春\n旧文检索片段")
         let anchor = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 0, progression: 0))
         try f.db.saveProgress(bookId: f.book.id, locator: anchor, progression: 0)
@@ -265,19 +270,17 @@ final class TXTAppendDatabaseTests: XCTestCase {
         let before = try f.snapshot()
         try withSQLite(f.url) { handle in
             let trigger = """
-                CREATE TRIGGER fail_append_test BEFORE INSERT ON search_segments
-                WHEN NEW.segment_index = 1 BEGIN SELECT RAISE(ABORT, 'controlled insert failure'); END
+                CREATE TRIGGER fail_append_test BEFORE INSERT ON chapters
+                WHEN NEW.chapter_index = 1 BEGIN SELECT RAISE(ABORT, 'controlled insert failure'); END
                 """
             XCTAssertEqual(sqlite3_exec(handle, trigger, nil, nil, nil), SQLITE_OK)
         }
         XCTAssertThrowsError(try f.apply(incoming))
         XCTAssertEqual(try f.snapshot(), before)
-        XCTAssertTrue(try f.db.searchContent(query: "后续检索片段").isEmpty)
-        XCTAssertFalse(try f.db.searchContent(query: "旧文检索片段").isEmpty)
-        if f.db.ftsEnabled {
-            XCTAssertEqual(try ftsCount(f.url, term: "旧文检索片段"), 1)
-            XCTAssertEqual(try ftsCount(f.url, term: "后续检索片段"), 0)
-        }
+        let absent = try await f.scan(f.text, query: "后续检索片段")
+        let original = try await f.scan(f.text, query: "旧文检索片段")
+        XCTAssertTrue(absent.isEmpty)
+        XCTAssertFalse(original.isEmpty)
     }
 
     private func withSQLite<T>(_ url: URL, run: (OpaquePointer) throws -> T) throws -> T {
@@ -288,18 +291,4 @@ final class TXTAppendDatabaseTests: XCTestCase {
         return try run(XCTUnwrap(pointer))
     }
 
-    private func ftsCount(_ url: URL, term: String) throws -> Int {
-        try withSQLite(url) { handle in
-            var query: OpaquePointer?
-            let sql = "SELECT count(*) FROM search_fts WHERE search_fts MATCH ?"
-            XCTAssertEqual(sqlite3_prepare_v2(handle, sql, -1, &query, nil), SQLITE_OK)
-            defer { sqlite3_finalize(query) }
-            return try term.withCString { ptr in
-                let statement = try XCTUnwrap(query)
-                XCTAssertEqual(sqlite3_bind_text(statement, 1, ptr, -1, nil), SQLITE_OK)
-                XCTAssertEqual(sqlite3_step(statement), SQLITE_ROW)
-                return Int(sqlite3_column_int(statement, 0))
-            }
-        }
-    }
 }

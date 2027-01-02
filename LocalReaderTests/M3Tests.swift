@@ -211,16 +211,11 @@ final class M3Tests: XCTestCase {
         try Data(folderA.utf8).write(to: folder.appendingPathComponent("文件夹甲.txt"))
         try Data(folderB.utf8).write(to: nested.appendingPathComponent("文件夹乙.txt"))
         try Data([1, 2, 3]).write(to: folder.appendingPathComponent("忽略.jpg"))
-        let keyName = "autoIndexSearchOnImport"
-        let previous = UserDefaults.standard.object(forKey: keyName)
-        defer { UserDefaults.standard.set(previous, forKey: keyName) }
-        UserDefaults.standard.set(false, forKey: keyName)
         env.importFolder(folder)
         await waitForImport(env)
         XCTAssertEqual(env.books.map(\.title).sorted(), ["文件夹甲", "文件夹乙"].sorted())
 
-        XCTAssertEqual(try env.database.searchSegmentCount(), 0)
-        UserDefaults.standard.set(previous, forKey: keyName)
+        try env.database.assertNoSearchCorpus()
 
         // Re-importing the same folder recognizes duplicates and keeps library size.
         env.importFolder(folder)
@@ -241,7 +236,8 @@ final class M3Tests: XCTestCase {
         await waitForImport(env)
         XCTAssertEqual(env.books.count, 3)
         XCTAssertTrue(env.books.contains(where: { $0.title == "ZIP新书" }))
-        XCTAssertFalse(try env.database.searchContent(query: "ZIP 批量导入正文").isEmpty)
+        let found = try await env.scanBooks("ZIP 批量导入正文")
+        XCTAssertFalse(found.isEmpty)
 
         // Zip Slip entries are rejected before extracting anything.
         let maliciousRoot = try makeDirectory()
@@ -583,7 +579,7 @@ final class M3Tests: XCTestCase {
         XCTAssertEqual(stats.privateCompletionCount, 1)
         XCTAssertEqual(stats.totalCompletionCount, 2)
         // Normal database contains no private book row, title, or per-book private session.
-        XCTAssertTrue(try env.database.searchBooks(query: "机密统计书").isEmpty)
+        XCTAssertTrue(SearchEngine.metadata(try env.database.fetchBooks(), query: "机密统计书").isEmpty)
         XCTAssertEqual(try env.database.bookCount(), 1)
         let normalSessions = try env.database.fetchReadingStats(now: day2, calendar: calendar, includePrivateAggregate: false)
         XCTAssertEqual(normalSessions.totalDurationSeconds, 2700, accuracy: 0.001)

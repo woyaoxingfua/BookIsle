@@ -375,7 +375,7 @@ enum BookTransferService {
         defer { try? scratch.close() }
         let named = temp.root.appendingPathComponent(fileStem(meta.title) + "." + meta.format.rawValue)
         try fm.linkItem(at: file, to: named)
-        let imported = try await BookImporter(paths: temp, database: scratch).importFile(at: named, buildSearchIndex: BookImporter.indexNewBooks)
+        let imported = try await BookImporter(paths: temp, database: scratch).importFile(at: named)
         guard imported.fileHash == meta.fileHash, imported.format == meta.format else { throw BookTransferError.invalid }
         if let records = item.records {
             try await scratch.mergeTransferRecords(records, into: imported, replaceProgress: true)
@@ -414,8 +414,7 @@ enum BookTransferService {
             }
             try db.insertBookBundle(BookBundle(book: book, chapters: bundle.chapters, progress: bundle.progress,
                                               bookmarks: marks, highlights: notes,
-                                              segments: bundle.segments, txtIndexData: bundle.txtIndexData,
-                                              indexEnabled: bundle.indexEnabled))
+                                              txtIndexData: bundle.txtIndexData))
         } catch {
             for url in staged { try? fm.removeItem(at: url) }
             throw error

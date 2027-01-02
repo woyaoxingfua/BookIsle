@@ -6,7 +6,6 @@ struct ParsedTXT {
     let author: String
     let text: String
     let chapters: [TXTChapter]
-    let segments: [SearchSegment]
 }
 
 enum TXTParser {
@@ -15,7 +14,7 @@ enum TXTParser {
         + "龍鳳臺灣繁體字測試這們個來時說會為對實現體閱讀書頁聲機會學習與經歷關係網絡語詞彙豐富龍馬精神鳳凰臺灣風雲閱讀經典繁體中文開始結束"
     )
 
-    static func parse(data: Data, fileName: String, config: TXTChapterRuleConfig = .default, buildSearchIndex: Bool = true) throws -> ParsedTXT {
+    static func parse(data: Data, fileName: String, config: TXTChapterRuleConfig = .default) throws -> ParsedTXT {
         guard !data.isEmpty else { throw LibraryError.emptyFile }
         let decoded = try decode(data: data)
         let text = normalize(decoded)
@@ -27,14 +26,12 @@ enum TXTParser {
         let title = fallbackTitle.isEmpty ? "未命名" : fallbackTitle
         let author = detectAuthor(in: text) ?? "未知作者"
         let chapters = TXTChapterDetector.detect(in: text, config: config).chapters
-        let segments = buildSearchIndex ? makeSearchSegments(text: text, chapters: chapters) : []
 
         return ParsedTXT(
             title: title,
             author: author,
             text: text,
-            chapters: chapters,
-            segments: segments
+            chapters: chapters
         )
     }
 
@@ -194,61 +191,6 @@ enum TXTParser {
         return score
     }
 
-    static func makeSearchSegments(text: String, chapters: [TXTChapter]) -> [SearchSegment] {
-        let nsText = text as NSString
-        let total = max(nsText.length, 1)
-        let targetLength = 800
-        let minimumSplit = 300
-        var segments: [SearchSegment] = []
-
-        for chapter in chapters {
-            let safeStart = min(max(chapter.startUTF16, 0), nsText.length)
-            let safeLength = min(max(chapter.lengthUTF16, 0), nsText.length - safeStart)
-            guard safeLength > 0 else { continue }
-            let chapterRange = NSRange(location: safeStart, length: safeLength)
-            let body = nsText.substring(with: chapterRange) as NSString
-            var cursor = 0
-
-            while cursor < body.length {
-                var end = min(cursor + targetLength, body.length)
-                if end < body.length {
-                    let searchStart = min(cursor + minimumSplit, end)
-                    let searchRange = NSRange(location: searchStart, length: end - searchStart)
-                    let newline = body.range(of: "\n", options: .backwards, range: searchRange)
-                    if newline.location != NSNotFound {
-                        end = NSMaxRange(newline)
-                    } else {
-                        let composed = body.rangeOfComposedCharacterSequence(at: max(cursor, end - 1))
-                        end = min(body.length, max(cursor + 1, NSMaxRange(composed)))
-                    }
-                }
-
-                let localRange = NSRange(location: cursor, length: max(0, end - cursor))
-                let chunk = body.substring(with: localRange)
-                if !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    let absoluteStart = safeStart + cursor
-                    segments.append(
-                        SearchSegment(
-                            title: chapter.title,
-                            text: chunk,
-                            locator: .txt(
-                                TXTLocator(
-                                    chapterIndex: chapter.index,
-                                    utf16Offset: cursor,
-                                    progression: Double(absoluteStart) / Double(total),
-                                    absoluteUTF16: absoluteStart
-                                )
-                            )
-                        )
-                    )
-                }
-                guard end > cursor else { break }
-                cursor = end
-            }
-        }
-        return segments
-    }
-
     private static func detectAuthor(in text: String) -> String? {
         guard let regex = try? NSRegularExpression(
             pattern: "(?:作者|作\\s*者)\\s*[:：]\\s*([^\\n]{1,30})"
@@ -296,8 +238,7 @@ struct TXTBlockIndex: Codable, Sendable {
         }
     }
 
-    // Old imports have no encoding field. Check the stored text and UTF-16 extent
-    // before accepting a candidate. Never materialize a whole decoded book here.
+    // Check the decoded text and UTF-16 extent before accepting an encoding.
     static func scan(data: Data, length: Int, matches: (Int, String) -> Bool) -> TXTBlockIndex? {
         guard data.count > 96 * 1024, length > 0 else { return nil }
         let encodings: [String.Encoding] = [.utf8, .utf16LittleEndian, .utf16BigEndian,

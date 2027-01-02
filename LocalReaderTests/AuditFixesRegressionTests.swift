@@ -59,7 +59,7 @@ final class AuditFixesRegressionTests: XCTestCase {
         XCTAssertGreaterThan(orig.length, 0, "替换段内子串映射回原文长度不应为 0")
     }
 
-    func testTXTAppendHeaderShiftDoesNotDoubleRebaseSearchSegments() throws {
+    func testTXTAppendHeaderShiftDoesNotDoubleRebaseSearchHits() async throws {
         let root = try makeTempDir("append-header")
         defer { try? FileManager.default.removeItem(at: root) }
         let paths = LibraryPaths(root: root)
@@ -79,7 +79,7 @@ final class AuditFixesRegressionTests: XCTestCase {
             fileHash: oldHash, fileName: "h1.txt", fileSize: Int64(oldData.count),
             coverPath: nil, addedAt: Date(), lastOpenedAt: nil, progression: 0
         )
-        try db.insertImportedBook(book: book, chapters: oldParsed.chapters, segments: oldParsed.segments)
+        try db.insertImportedBook(book: book, chapters: oldParsed.chapters)
 
         let updated = try db.applyTXTAppend(
             book: book,
@@ -90,11 +90,13 @@ final class AuditFixesRegressionTests: XCTestCase {
         )
         XCTAssertNotEqual(updated.fileHash, oldHash)
         XCTAssertGreaterThanOrEqual(try db.chapters(bookId: book.id).count, 3)
-        let hits = try db.searchContent(query: "追加的新章节内容", bookId: book.id, limit: 10)
+        let file = paths.fileURL(named: updated.fileName)
+        try newData.write(to: file)
+        let hits = try await db.scanFile(file, book: updated, query: "追加的新章节内容", limit: 10)
         XCTAssertFalse(hits.isEmpty, "书头变化续更后应能正常检索新增章节")
         if case let .txt(loc)? = hits.first?.locator, let abs = loc.currentAbsoluteUTF16 {
             let expectedStart = (newText as NSString).range(of: "追加的新章节内容").location
-            XCTAssertLessThanOrEqual(abs, expectedStart, "搜索段绝对偏移不应被二次叠加 header.shift")
+            XCTAssertEqual(abs, expectedStart, "搜索段绝对偏移不应被二次叠加 header.shift")
         }
     }
 
@@ -113,7 +115,7 @@ final class AuditFixesRegressionTests: XCTestCase {
             fileHash: "old", fileName: "old.txt", fileSize: Int64(oldText.utf8.count),
             coverPath: nil, addedAt: Date(), lastOpenedAt: nil, progression: 0
         )
-        try db.insertImportedBook(book: book, chapters: parsed.chapters, segments: [])
+        try db.insertImportedBook(book: book, chapters: parsed.chapters)
         let oldStart = (oldText as NSString).range(of: "关键高亮句子").location
         let oldEnd = oldStart + ("关键高亮句子" as NSString).length
         let bm = Bookmark(
@@ -138,7 +140,6 @@ final class AuditFixesRegressionTests: XCTestCase {
             newFileHash: "new",
             newFileSize: Int64(newText.utf8.count),
             chapters: parsed.chapters,
-            segments: parsed.segments,
             txtIndex: nil,
             newLocator: nil,
             newProgression: 0.5,
@@ -231,8 +232,8 @@ final class AuditFixesRegressionTests: XCTestCase {
 
         let oldBook = Book(id: "old", title: "旧版书籍", author: "A", format: .txt, fileHash: "h1", fileName: "h1.txt", fileSize: 10, coverPath: nil, addedAt: Date(), lastOpenedAt: nil, progression: 0)
         let newBook = Book(id: "new", title: "新版书籍", author: "A", format: .txt, fileHash: "h2", fileName: "h2.txt", fileSize: 20, coverPath: nil, addedAt: Date(), lastOpenedAt: nil, progression: 0)
-        try db.insertImportedBook(book: oldBook, chapters: [], segments: [])
-        try db.insertImportedBook(book: newBook, chapters: [], segments: [])
+        try db.insertImportedBook(book: oldBook, chapters: [])
+        try db.insertImportedBook(book: newBook, chapters: [])
         try db.addBookmark(Bookmark(bookId: "old", locator: .txt(TXTLocator(chapterIndex: 0, utf16Offset: 0, progression: 0.1)), title: "重复书签"))
         try db.addBookmark(Bookmark(bookId: "new", locator: .txt(TXTLocator(chapterIndex: 0, utf16Offset: 0, progression: 0.1)), title: "重复书签"))
         let fetchedOld = try XCTUnwrap(db.book(id: "old"))

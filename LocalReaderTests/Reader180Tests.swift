@@ -66,7 +66,7 @@ final class Reader180Tests: XCTestCase {
         XCTAssertFalse(ReaderPullDownBookmarkPolicy.shouldToggle(translation: CGSize(width: 12, height: 30)))
     }
 
-    func testClearAndRebuildSearchIndex() async throws {
+    func testLegacySearchTablesRetireAtomically() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lr-180-idx-\(UUID().uuidString)")
         let paths = LibraryPaths(root: root)
         try paths.prepare()
@@ -77,26 +77,32 @@ final class Reader180Tests: XCTestCase {
         let txtURL = root.appendingPathComponent("索引测试.txt")
         try Data("第一章 启程\n这是一段用来验证清除和重建全文索引的测试内容。".utf8).write(to: txtURL)
         let book = try await importer.importFile(at: txtURL)
+        let saved = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 1, progression: 0.1))
+        try db.saveProgress(bookId: book.id, locator: saved, progression: 0.1)
+        try await db.dbQueue.write { connection in
+            try connection.execute(sql: """
+                CREATE TABLE search_segments(id INTEGER PRIMARY KEY, text TEXT);
+                CREATE VIRTUAL TABLE search_fts USING fts5(text, content='search_segments', tokenize='trigram');
+                CREATE TRIGGER search_segments_ai AFTER INSERT ON search_segments BEGIN
+                    INSERT INTO search_fts(rowid,text) VALUES (new.id,new.text);
+                END;
+                INSERT INTO search_segments VALUES (1,'旧版副本');
+                """)
+        }
+        try db.close()
+        for _ in 0..<2 {
+            let reopened = try AppDatabase(url: root.appendingPathComponent("library.sqlite"))
+            try reopened.assertNoSearchCorpus()
+            XCTAssertEqual(try reopened.book(id: book.id)?.title, book.title)
+            XCTAssertEqual(try reopened.loadProgress(bookId: book.id)?.locator, saved)
+            let hits = try await reopened.scanFile(paths.fileURL(named: book.fileName), book: book, query: "验证清除")
+            XCTAssertEqual(hits.count, 1)
+            try reopened.close()
+        }
 
-        XCTAssertGreaterThan(try db.searchSegmentCount(), 0)
-        XCTAssertFalse(try db.searchContent(query: "验证清除").isEmpty)
-
-        try db.clearSearchIndex()
-        XCTAssertEqual(try db.searchSegmentCount(), 0)
-        XCTAssertTrue(try db.searchContent(query: "验证清除").isEmpty)
-        // Book row stays intact
-        XCTAssertEqual(try db.book(id: book.id)?.title, book.title)
-
-        // Rebuild from source file restores full-text search
-        let storedURL = paths.filesDir.appendingPathComponent(book.fileName)
-        let segments = try await BookImporter.extractSearchSegments(for: book, at: storedURL)
-        try db.replaceSearchSegments(bookId: book.id, segments: segments)
-        let rebuilt = try db.rebuildSearchIndex()
-        XCTAssertGreaterThan(rebuilt, 0)
-        XCTAssertFalse(try db.searchContent(query: "验证清除").isEmpty)
     }
 
-    func testImportWithoutSearchIndexSkipsSegments() async throws {
+    func testImportKeepsChaptersWithoutStoringCorpus() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lr-180-noindex-\(UUID().uuidString)")
         let paths = LibraryPaths(root: root)
         try paths.prepare()
@@ -106,13 +112,10 @@ final class Reader180Tests: XCTestCase {
         let importer = BookImporter(paths: paths, database: db)
         let txtURL = root.appendingPathComponent("跳过索引.txt")
         try Data("第一章\n正文内容。".utf8).write(to: txtURL)
-        let imported = try await importer.importFile(at: txtURL, buildSearchIndex: false)
-        XCTAssertFalse(try db.shouldIndex(imported.id))
-        let parsed = try TXTParser.parse(data: Data(contentsOf: txtURL), fileName: "sample.txt", buildSearchIndex: false)
-        XCTAssertTrue(parsed.segments.isEmpty)
-        XCTAssertFalse(parsed.chapters.isEmpty)
+        let imported = try await importer.importFile(at: txtURL)
+        try db.assertNoSearchCorpus()
+        XCTAssertFalse(try db.chapters(bookId: imported.id).isEmpty)
 
-        XCTAssertEqual(try db.searchSegmentCount(), 0)
         XCTAssertEqual(try db.bookCount(), 1)
     }
 

@@ -154,8 +154,8 @@ final class Reader230Tests: XCTestCase {
             lastOpenedAt: nil,
             progression: 0.1
         )
-        try env.database.insertImportedBook(book: older, chapters: [], segments: [])
-        try env.database.insertImportedBook(book: newer, chapters: [], segments: [])
+        try env.database.insertImportedBook(book: older, chapters: [])
+        try env.database.insertImportedBook(book: newer, chapters: [])
         env.reloadBooks()
 
         XCTAssertEqual(

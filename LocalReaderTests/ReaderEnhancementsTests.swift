@@ -98,7 +98,7 @@ final class ReaderEnhancementsTests: XCTestCase {
         let dbURL = dir.appendingPathComponent("library.sqlite")
         let db = try AppDatabase(url: dbURL)
         let book = makeBook(id: "b1", title: "原始书名", author: "原作者", isPinned: false)
-        try db.insertImportedBook(book: book, chapters: [], segments: [])
+        try db.insertImportedBook(book: book, chapters: [])
 
         try db.updateBookMetadata(id: "b1", title: "  新书名  ", author: "  新作者 ")
         try db.setBookPinned(id: "b1", pinned: true)

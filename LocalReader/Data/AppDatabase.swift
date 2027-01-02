@@ -21,32 +21,32 @@ struct GlobalNoteItem: Identifiable, Hashable {
 final class AppDatabase: @unchecked Sendable {
     let dbQueue: DatabaseQueue
     let databaseURL: URL
-    let ftsEnabled: Bool
 
     init(url: URL) throws {
         databaseURL = url.standardizedFileURL
         dbQueue = try DatabaseQueue(path: url.path)
-        ftsEnabled = try Self.bootstrap(dbQueue)
+        try Self.bootstrap(dbQueue)
     }
 
     func close() throws {
         try dbQueue.close()
     }
 
-    private static func bootstrap(_ dbQueue: DatabaseQueue) throws -> Bool {
+    private static func bootstrap(_ dbQueue: DatabaseQueue) throws {
         try dbQueue.write { db in
             try db.execute(sql: "PRAGMA foreign_keys = ON")
             for statement in schemaStatements {
                 try db.execute(sql: statement)
             }
+            // Retire the disposable corpus atomically, including its triggers. Leave old
+            // nullable flags alone so upgrading never requires rebuilding the books table.
+            if try db.tableExists("search_segments") || db.tableExists("search_fts") {
+                try db.execute(sql: "PRAGMA secure_delete = ON")
+                try db.execute(sql: "DROP TABLE IF EXISTS search_segments")
+                try db.execute(sql: "DROP TABLE IF EXISTS search_fts")
+            }
             try ensureColumn(db, table: "books", column: "chapter_rule", definition: "BLOB")
             try ensureColumn(db, table: "books", column: "private_rules", definition: "BLOB")
-            try ensureColumn(db, table: "books", column: "index_enabled", definition: "INTEGER")
-            try db.execute(sql: """
-                UPDATE books SET index_enabled = EXISTS(
-                    SELECT 1 FROM search_segments WHERE book_id = books.id
-                ) WHERE index_enabled IS NULL
-                """)
             try ensureColumn(db, table: "books", column: "txt_index_v1", definition: "BLOB")
             try ensureColumn(db, table: "books", column: "cover_recipe_v1", definition: "BLOB")
             try ensureColumn(db, table: "books", column: "txt_append_start_utf16", definition: "INTEGER")
@@ -64,44 +64,6 @@ final class AppDatabase: @unchecked Sendable {
             try ensureColumn(db, table: "highlights", column: "pdf_end_char", definition: "INTEGER")
             try ensureColumn(db, table: "highlights", column: "pdf_page_rects_json", definition: "BLOB")
         }
-
-        var enabled = false
-        do {
-            try dbQueue.write { db in
-                try db.execute(
-                    sql: """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS search_fts
-                    USING fts5(text, content='search_segments', content_rowid='id', tokenize='trigram')
-                    """
-                )
-                try db.execute(
-                    sql: """
-                    CREATE TRIGGER IF NOT EXISTS search_segments_ai AFTER INSERT ON search_segments BEGIN
-                        INSERT INTO search_fts(rowid, text) VALUES (new.id, new.text);
-                    END
-                    """
-                )
-                try db.execute(
-                    sql: """
-                    CREATE TRIGGER IF NOT EXISTS search_segments_ad AFTER DELETE ON search_segments BEGIN
-                        INSERT INTO search_fts(search_fts, rowid, text) VALUES ('delete', old.id, old.text);
-                    END
-                    """
-                )
-                try db.execute(
-                    sql: """
-                    CREATE TRIGGER IF NOT EXISTS search_segments_au AFTER UPDATE ON search_segments BEGIN
-                        INSERT INTO search_fts(search_fts, rowid, text) VALUES ('delete', old.id, old.text);
-                        INSERT INTO search_fts(rowid, text) VALUES (new.id, new.text);
-                    END
-                    """
-                )
-            }
-            enabled = true
-        } catch {
-            enabled = false
-        }
-        return enabled
     }
 
     private static func ensureColumn(
@@ -233,17 +195,6 @@ final class AppDatabase: @unchecked Sendable {
             completions INTEGER NOT NULL DEFAULT 0
         )
         """,
-        """
-        CREATE TABLE IF NOT EXISTS search_segments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            book_id TEXT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-            segment_index INTEGER NOT NULL,
-            title TEXT NOT NULL DEFAULT '',
-            text TEXT NOT NULL,
-            locator_json BLOB NOT NULL
-        )
-        """,
-        "CREATE INDEX IF NOT EXISTS idx_search_segments_book ON search_segments(book_id, segment_index)",
         "CREATE INDEX IF NOT EXISTS idx_bookmarks_book ON bookmarks(book_id, created_at)",
         "CREATE INDEX IF NOT EXISTS idx_highlights_book ON highlights(book_id, created_at)",
         "CREATE INDEX IF NOT EXISTS idx_collection_books_book ON collection_books(book_id)",
@@ -306,33 +257,13 @@ final class AppDatabase: @unchecked Sendable {
     }
 
     func buildMissingIndex(book: Book, url: URL, chapters: [TXTChapter]) throws -> TXTBlockIndex? {
-        guard let last = chapters.last, book.format == .txt,
+        guard !chapters.isEmpty, book.format == .txt,
               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
               data.count > 96 * 1024, data.count == book.fileSize,
               try BookImporter.sha256Hex(of: url) == book.fileHash else { return nil }
-        // A long ASCII preface cannot distinguish GB18030 from Big5. Match
-        // the first non-ASCII search segment at its exact original coordinates.
-        let probe = try dbQueue.read { db -> (NSRange, NSString)? in
-            guard let row = try Row.fetchOne(db, sql: """
-                SELECT text, locator_json FROM search_segments
-                WHERE book_id = ? AND length(CAST(text AS BLOB)) > length(text)
-                ORDER BY segment_index LIMIT 1
-                """, arguments: [book.id]) else { return nil }
-            let bytes: Data = row["locator_json"]
-            let text: String = row["text"]
-            guard case let .txt(loc) = try JSONDecoder().decode(ReadingLocator.self, from: bytes),
-                  let chapter = chapters.first(where: { $0.index == loc.chapterIndex }) else { return nil }
-            return (NSRange(location: chapter.startUTF16 + loc.utf16Offset, length: text.utf16.count), text as NSString)
-        }
-        let length = last.startUTF16 + last.lengthUTF16
-        return TXTBlockIndex.scan(data: data, length: length) { offset, chunk in
-            guard let (range, sample) = probe else { return true }
-            let shared = NSIntersectionRange(range, NSRange(location: offset, length: chunk.utf16.count))
-            guard shared.length > 0 else { return true }
-            let a = sample.substring(with: NSRange(location: shared.location - range.location, length: shared.length))
-            let b = (chunk as NSString).substring(with: NSRange(location: shared.location - offset, length: shared.length))
-            return a.utf16.elementsEqual(b.utf16)
-        }
+        // Validate legacy encodings against the same decoder used for import.
+        let text = TXTParser.normalize(try TXTParser.decode(data: data))
+        return TXTBlockIndex.build(data: data, normalized: text)
     }
 
     func cacheIndex(_ index: TXTBlockIndex, for book: Book) throws {
@@ -369,13 +300,7 @@ final class AppDatabase: @unchecked Sendable {
         }
     }
 
-    func shouldIndex(_ id: String) throws -> Bool {
-        try dbQueue.read { db in
-            try Bool.fetchOne(db, sql: "SELECT index_enabled FROM books WHERE id = ?", arguments: [id]) ?? false
-        }
-    }
-
-    func insertImportedBook(book: Book, chapters: [TXTChapter], segments: [SearchSegment], txtIndex: TXTBlockIndex? = nil, indexEnabled: Bool? = nil) throws {
+    func insertImportedBook(book: Book, chapters: [TXTChapter], txtIndex: TXTBlockIndex? = nil) throws {
         try dbQueue.write { db in
             try db.execute(
                 sql: """
@@ -390,8 +315,6 @@ final class AppDatabase: @unchecked Sendable {
                 ]
             )
 
-            try db.execute(sql: "UPDATE books SET index_enabled = ? WHERE id = ?",
-                           arguments: [indexEnabled ?? !segments.isEmpty, book.id])
             if let txtIndex {
                 let blob = try JSONEncoder().encode(txtIndex)
                 try db.execute(sql: "UPDATE books SET txt_index_v1 = ? WHERE id = ?", arguments: [blob, book.id])
@@ -407,20 +330,6 @@ final class AppDatabase: @unchecked Sendable {
                     arguments: [
                         book.id, chapter.index, chapter.title, chapter.startUTF16, chapter.lengthUTF16,
                     ]
-                )
-            }
-
-            let encoder = JSONEncoder()
-            let segmentInsert = try db.makeStatement(
-                sql: """
-                INSERT INTO search_segments(book_id, segment_index, title, text, locator_json)
-                VALUES (?, ?, ?, ?, ?)
-                """
-            )
-            for (index, segment) in segments.enumerated() {
-                let locatorData = try encoder.encode(segment.locator)
-                try segmentInsert.execute(
-                    arguments: [book.id, index, segment.title, segment.text, locatorData]
                 )
             }
         }
@@ -462,14 +371,9 @@ final class AppDatabase: @unchecked Sendable {
                     try db.execute(sql: "DELETE FROM reading_completions WHERE book_id = ?", arguments: [id])
                     try db.execute(sql: "UPDATE reading_sessions SET book_id = '' WHERE book_id = ?", arguments: [id])
                 }
-                try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM collection_books WHERE book_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM book_tags WHERE book_id = ?", arguments: [id])
                 try db.execute(sql: "DELETE FROM books WHERE id = ?", arguments: [id])
-            }
-            // Remove stale tokens once, inside the same transaction as every source deletion.
-            if movingToVault && ftsEnabled {
-                try db.execute(sql: "INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
             }
         }
     }
@@ -501,7 +405,6 @@ final class AppDatabase: @unchecked Sendable {
         newFileHash: String,
         newFileSize: Int64,
         chapters: [TXTChapter],
-        segments: [SearchSegment],
         txtIndex: TXTBlockIndex?,
         newLocator: ReadingLocator?,
         newProgression: Double,
@@ -535,20 +438,6 @@ final class AppDatabase: @unchecked Sendable {
             )
             for chapter in chapters {
                 try chStmt.execute(arguments: [bookId, chapter.index, chapter.title, chapter.startUTF16, chapter.lengthUTF16])
-            }
-            try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [bookId])
-            if !segments.isEmpty {
-                let encoder = JSONEncoder()
-                let segStmt = try db.makeStatement(
-                    sql: """
-                    INSERT INTO search_segments(book_id, segment_index, title, text, locator_json)
-                    VALUES (?, ?, ?, ?, ?)
-                    """
-                )
-                for (index, segment) in segments.enumerated() {
-                    let locatorData = try encoder.encode(segment.locator)
-                    try segStmt.execute(arguments: [bookId, index, segment.title, segment.text, locatorData])
-                }
             }
             if let offsetMap, let newText {
                 let newNS = newText as NSString
@@ -620,9 +509,6 @@ final class AppDatabase: @unchecked Sendable {
                     """,
                     arguments: [bookId, data, newProgression, Date().timeIntervalSince1970]
                 )
-            }
-            if ftsEnabled {
-                try db.execute(sql: "INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
             }
         }
     }
@@ -742,7 +628,6 @@ final class AppDatabase: @unchecked Sendable {
         let chapters = TXTChapterDetector.detect(in: text, config: config).chapters
         guard !chapters.isEmpty else { throw TXTAppendDatabaseError.invalidChapters }
         let next = TXTAnchorResolver(normalizedText: text, chapters: chapters)
-        let segments = try shouldIndex(book.id) ? TXTParser.makeSearchSegments(text: text, chapters: chapters) : []
         try dbQueue.write { db in
             try db.execute(sql: "UPDATE books SET chapter_rule = ? WHERE id = ? AND file_hash = ? AND format = 'txt'",
                            arguments: [try JSONEncoder().encode(config), book.id, book.fileHash])
@@ -770,13 +655,6 @@ final class AppDatabase: @unchecked Sendable {
                 """)
             for c in chapters {
                 try insert.execute(arguments: [book.id, c.index, c.title, c.startUTF16, c.lengthUTF16])
-            }
-            try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [book.id])
-            let add = try db.makeStatement(sql: """
-                INSERT INTO search_segments(book_id, segment_index, title, text, locator_json) VALUES (?, ?, ?, ?, ?)
-                """)
-            for (i, segment) in segments.enumerated() {
-                try add.execute(arguments: [book.id, i, segment.title, segment.text, try segment.locator.encoded()])
             }
         }
     }
@@ -964,183 +842,8 @@ final class AppDatabase: @unchecked Sendable {
         }
     }
 
-    // MARK: - Search
-
-    func searchBooks(query: String, limit: Int = 20) throws -> [SearchHit] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, limit > 0 else { return [] }
-        let pattern = Self.likePattern(trimmed)
-        return try dbQueue.read { db in
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
-                SELECT id, title, author, format FROM (SELECT * FROM books WHERE id NOT IN (SELECT source FROM merged_books))
-                WHERE title LIKE ? ESCAPE '\\' OR author LIKE ? ESCAPE '\\'
-                ORDER BY COALESCE(last_opened_at, added_at) DESC
-                LIMIT ?
-                """,
-                arguments: [pattern, pattern, limit]
-            )
-            return rows.map { row in
-                let id: String = row["id"]
-                let title: String = row["title"]
-                let author: String = row["author"]
-                let rawFormat: String = row["format"]
-                let titleMatches = (title as NSString).range(
-                    of: trimmed,
-                    options: [.caseInsensitive, .diacriticInsensitive]
-                ).location != NSNotFound
-                return SearchHit(
-                    id: "title-\(id)",
-                    bookId: id,
-                    bookTitle: title,
-                    format: BookFormat(rawValue: rawFormat) ?? .txt,
-                    title: "书名 / 作者",
-                    snippet: titleMatches ? title : author,
-                    locator: nil
-                )
-            }
-        }
-    }
-
-    func searchContent(
-        query: String,
-        bookId: String? = nil,
-        limit: Int = 60
-    ) throws -> [SearchHit] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, limit > 0 else { return [] }
-
-        var hits: [SearchHit] = []
-        if ftsEnabled && trimmed.count >= 3 {
-            hits = try searchContentFTS(query: trimmed, bookId: bookId, limit: limit)
-        }
-        if hits.isEmpty {
-            hits = try searchContentLike(query: trimmed, bookId: bookId, limit: limit)
-        }
-        return hits
-    }
-
-    private func searchContentFTS(query: String, bookId: String?, limit: Int) throws -> [SearchHit] {
-        let escaped = query.replacingOccurrences(of: "\"", with: "\"\"")
-        let match = "\"\(escaped)\""
-        return try dbQueue.read { db in
-            var arguments: StatementArguments = [match]
-            var sql = """
-                SELECT s.book_id, s.segment_index, s.title AS segment_title, s.text,
-                       s.locator_json, b.title AS book_title, b.format
-                FROM search_fts f
-                JOIN search_segments s ON s.id = f.rowid
-                JOIN books b ON b.id = s.book_id
-                WHERE search_fts MATCH ? AND b.id NOT IN (SELECT source FROM merged_books)
-                """
-            if let bookId {
-                sql += " AND s.book_id = ?"
-                arguments += [bookId]
-            }
-            sql += " ORDER BY b.last_opened_at DESC, s.segment_index ASC LIMIT ?"
-            arguments += [limit]
-            let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-            return try Self.searchHits(rows: rows, query: query, limit: limit, db: db)
-        }
-    }
-
-    private func searchContentLike(query: String, bookId: String?, limit: Int) throws -> [SearchHit] {
-        let pattern = Self.likePattern(query)
-        return try dbQueue.read { db in
-            var arguments: StatementArguments = [pattern]
-            var sql = """
-                SELECT s.book_id, s.segment_index, s.title AS segment_title, s.text,
-                       s.locator_json, b.title AS book_title, b.format
-                FROM search_segments s
-                JOIN books b ON b.id = s.book_id
-                WHERE b.id NOT IN (SELECT source FROM merged_books) AND s.text LIKE ? ESCAPE '\\'
-                """
-            if let bookId {
-                sql += " AND s.book_id = ?"
-                arguments += [bookId]
-            }
-            sql += " ORDER BY b.last_opened_at DESC, s.segment_index ASC LIMIT ?"
-            arguments += [limit]
-            let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-            return try Self.searchHits(rows: rows, query: query, limit: limit, db: db)
-        }
-    }
-
-    func searchSegmentCount() throws -> Int {
-        try dbQueue.read { db in
-            try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM search_segments") ?? 0
-        }
-    }
-
-    func searchSegmentCount(bookId: String) throws -> Int {
-        try dbQueue.read { db in
-            try Int.fetchOne(
-                db, sql: "SELECT COUNT(*) FROM search_segments WHERE book_id = ?", arguments: [bookId]
-            ) ?? 0
-        }
-    }
-
-    func replaceSearchSegments(bookId: String, segments: [SearchSegment], expectedFile: Book? = nil) throws {
-        try dbQueue.write { db in
-            if let expectedFile {
-                guard try Row.fetchOne(db, sql: """
-                    SELECT id FROM books
-                    WHERE id = ? AND file_hash = ? AND file_name = ? AND file_size = ? AND format = ?
-                    """, arguments: [
-                        expectedFile.id, expectedFile.fileHash, expectedFile.fileName,
-                        expectedFile.fileSize, expectedFile.format.rawValue
-                    ]) != nil else { throw TXTRevisionError.expired }
-            }
-            try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [bookId])
-            guard !segments.isEmpty else {
-                try db.execute(sql: "UPDATE books SET index_enabled = 0 WHERE id = ?", arguments: [bookId])
-                return
-            }
-            try db.execute(sql: "UPDATE books SET index_enabled = 1 WHERE id = ?", arguments: [bookId])
-            let encoder = JSONEncoder()
-            let stmt = try db.makeStatement(
-                sql: """
-                INSERT INTO search_segments(book_id, segment_index, title, text, locator_json)
-                VALUES (?, ?, ?, ?, ?)
-                """
-            )
-            for (index, segment) in segments.enumerated() {
-                let locatorData = try encoder.encode(segment.locator)
-                try stmt.execute(arguments: [bookId, index, segment.title, segment.text, locatorData])
-            }
-        }
-    }
-
-    func clearSearchIndex(bookId: String) throws {
-        try dbQueue.write { db in
-            guard try Int.fetchOne(db, sql: "SELECT 1 FROM books WHERE id = ?", arguments: [bookId]) != nil else {
-                throw TXTRevisionError.expired
-            }
-            try db.execute(sql: "UPDATE books SET index_enabled = 0 WHERE id = ?", arguments: [bookId])
-            try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [bookId])
-        }
-    }
-
-    func clearSearchIndex() throws {
-        try dbQueue.write { db in
-            try db.execute(sql: "UPDATE books SET index_enabled = 0")
-            try db.execute(sql: "DELETE FROM search_segments")
-            if ftsEnabled {
-                try db.execute(sql: "INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
-            }
-        }
+    func compactDatabase() throws {
         try dbQueue.vacuum()
-    }
-
-    func rebuildSearchIndex() throws -> Int {
-        try dbQueue.write { db in
-            if ftsEnabled {
-                try db.execute(sql: "INSERT INTO search_fts(search_fts) VALUES ('rebuild')")
-                try db.execute(sql: "INSERT INTO search_fts(search_fts) VALUES ('optimize')")
-            }
-            return try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM search_segments") ?? 0
-        }
     }
 
     // MARK: - Book bundles (moving between the normal and private libraries)
@@ -1246,24 +949,6 @@ final class AppDatabase: @unchecked Sendable {
                 )
             }
 
-            let segmentRows = try Row.fetchAll(
-                db,
-                sql: """
-                SELECT segment_index, title, text, locator_json
-                FROM search_segments WHERE book_id = ? ORDER BY segment_index
-                """,
-                arguments: [id]
-            )
-            let segments = segmentRows.map { row in
-                let locatorData: Data = row["locator_json"]
-                return StoredSearchSegment(
-                    segmentIndex: row["segment_index"],
-                    title: row["title"],
-                    text: row["text"],
-                    locatorData: locatorData
-                )
-            }
-
             let privateData: Data? = bookRow["private_rules"]
             return BookBundle(
                 book: book,
@@ -1271,11 +956,10 @@ final class AppDatabase: @unchecked Sendable {
                 progress: progress,
                 bookmarks: bookmarks,
                 highlights: highlights,
-                segments: segments,
                 txtIndexData: bookRow["txt_index_v1"],
                 tags: try String.fetchAll(db, sql: "SELECT tag FROM book_tags WHERE book_id = ? ORDER BY created_at, tag",
                                           arguments: [id]),
-                chapterRule: bookRow["chapter_rule"], indexEnabled: bookRow["index_enabled"],
+                chapterRule: bookRow["chapter_rule"],
                 privateRules: try privateData.map { try JSONDecoder().decode([TXTRenderRule].self, from: $0) }
             )
         }
@@ -1297,8 +981,8 @@ final class AppDatabase: @unchecked Sendable {
                 ]
             )
             let ruleData = try bundle.privateRules.map { try JSONEncoder().encode($0) }
-            try db.execute(sql: "UPDATE books SET chapter_rule = ?, index_enabled = ?, private_rules = ? WHERE id = ?",
-                           arguments: [bundle.chapterRule, bundle.indexEnabled ?? !bundle.segments.isEmpty, ruleData, book.id])
+            try db.execute(sql: "UPDATE books SET chapter_rule = ?, private_rules = ? WHERE id = ?",
+                           arguments: [bundle.chapterRule, ruleData, book.id])
             for (index, tag) in (bundle.tags ?? []).enumerated() {
                 try db.execute(sql: "INSERT INTO book_tags(book_id, tag, created_at) VALUES (?, ?, ?)",
                                arguments: [book.id, tag, book.addedAt.timeIntervalSince1970 + Double(index) / 1000])
@@ -1359,17 +1043,6 @@ final class AppDatabase: @unchecked Sendable {
                         highlight.pdfPageRectsData,
                         highlight.createdAt.timeIntervalSince1970,
                         highlight.updatedAt.timeIntervalSince1970,
-                    ]
-                )
-            }
-            for segment in bundle.segments {
-                try db.execute(
-                    sql: """
-                    INSERT INTO search_segments(book_id, segment_index, title, text, locator_json)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    arguments: [
-                        book.id, segment.segmentIndex, segment.title, segment.text, segment.locatorData,
                     ]
                 )
             }
@@ -1859,180 +1532,5 @@ final class AppDatabase: @unchecked Sendable {
             isPinned: ((row["is_pinned"] as Int64?) ?? 0) != 0,
             importNote: row["import_note"]
         )
-    }
-
-    private static let maxOccurrencesPerSegment = 6
-
-    // Search segments use the imported chapters, even when the reader uses custom rules.
-    // Fetch each matching chapter and the original text length once per search snapshot.
-    private struct TXTSearchChapter {
-        let start: Int
-        let length: Int
-        let total: Int
-    }
-
-    private static func searchHits(rows: [Row], query: String, limit: Int, db: Database) throws -> [SearchHit] {
-        var chapters: [String: [Int: TXTSearchChapter]] = [:]
-        var hits: [SearchHit] = []
-        for row in rows {
-            guard let data: Data = row["locator_json"],
-                  let locator = try? ReadingLocator.decode(data) else { continue }
-            var chapter: TXTSearchChapter?
-            if case let .txt(target) = locator {
-                let id: String = row["book_id"]
-                chapter = chapters[id]?[target.chapterIndex]
-                if chapter == nil, let record = try Row.fetchOne(db, sql: """
-                    SELECT c.start_utf16, c.length_utf16,
-                           tail.start_utf16 AS tail_start, tail.length_utf16 AS tail_length
-                    FROM chapters c JOIN chapters tail ON tail.book_id = c.book_id
-                    WHERE c.book_id = ? AND c.chapter_index = ?
-                    ORDER BY tail.chapter_index DESC LIMIT 1
-                    """, arguments: [id, target.chapterIndex]) {
-                    let tail: Int = record["tail_start"]
-                    let length: Int = record["tail_length"]
-                    if tail >= 0, length > 0, length <= Int.max - tail {
-                        chapter = TXTSearchChapter(start: record["start_utf16"], length: record["length_utf16"],
-                                                   total: tail + length)
-                        chapters[id, default: [:]][target.chapterIndex] = chapter
-                    }
-                }
-            }
-            let matches = mapSearchHits(row: row, query: query, decodedLocator: locator, chapter: chapter)
-            hits.append(contentsOf: matches.prefix(limit - hits.count))
-            if hits.count == limit { break }
-        }
-        return hits
-    }
-
-    private static func mapSearchHits(row: Row, query: String, decodedLocator: ReadingLocator,
-                                      chapter: TXTSearchChapter?) -> [SearchHit] {
-        let rawFormat: String = row["format"]
-        let bookId: String = row["book_id"]
-        let segmentIndex: Int = row["segment_index"]
-        let segmentTitle: String = row["segment_title"]
-        let text: String = row["text"]
-        let bookTitle: String = row["book_title"]
-        let format = BookFormat(rawValue: rawFormat) ?? .txt
-        let occurrences = occurrenceRanges(in: text, query: query)
-
-        guard !occurrences.isEmpty else {
-            return [
-                SearchHit(
-                    id: "\(bookId)-\(segmentIndex)-0",
-                    bookId: bookId,
-                    bookTitle: bookTitle,
-                    format: format,
-                    title: segmentTitle,
-                    snippet: makeFallbackSnippet(text: text),
-                    locator: decodedLocator
-                ),
-            ]
-        }
-
-        return occurrences.enumerated().map { occurrence, range in
-            SearchHit(
-                id: "\(bookId)-\(segmentIndex)-\(occurrence)",
-                bookId: bookId,
-                bookTitle: bookTitle,
-                format: format,
-                title: segmentTitle,
-                snippet: makeSnippet(text: text, matchRange: range),
-                locator: refineTXTLocation(decodedLocator, matchRange: range, chapter: chapter)
-            )
-        }
-    }
-
-    private static func occurrenceRanges(in text: String, query: String) -> [NSRange] {
-        let nsText = text as NSString
-        guard nsText.length > 0, !query.isEmpty else { return [] }
-
-        var ranges: [NSRange] = []
-        var cursor = 0
-        while cursor < nsText.length, ranges.count < maxOccurrencesPerSegment {
-            let searchRange = NSRange(location: cursor, length: nsText.length - cursor)
-            let range = nsText.range(
-                of: query,
-                options: [.caseInsensitive, .diacriticInsensitive],
-                range: searchRange
-            )
-            guard range.location != NSNotFound, range.length > 0 else { break }
-            ranges.append(range)
-            cursor = NSMaxRange(range)
-        }
-        return ranges
-    }
-
-    private static func refineTXTLocation(
-        _ locator: ReadingLocator,
-        matchRange: NSRange,
-        chapter: TXTSearchChapter?
-    ) -> ReadingLocator {
-        guard case let .txt(segment) = locator, segment.utf16Offset >= 0,
-              matchRange.location <= Int.max - segment.utf16Offset else { return locator }
-        let relative = segment.utf16Offset + matchRange.location
-        guard let chapter, chapter.start >= 0, chapter.start < chapter.total,
-              chapter.length <= chapter.total - chapter.start, relative < chapter.length,
-              matchRange.length <= chapter.length - relative else {
-            // An old book without a chapter table can still use its legacy jump.
-            guard segment.isLegacy else { return locator }
-            return .txt(TXTLocator(chapterIndex: segment.chapterIndex, utf16Offset: relative,
-                                   progression: segment.progression))
-        }
-        let base = chapter.start + segment.utf16Offset
-        guard segment.isLegacy || segment.currentAbsoluteUTF16 == base,
-              segment.progression == Double(base) / Double(chapter.total) else { return locator }
-        let absolute = chapter.start + relative
-        return .txt(TXTLocator(chapterIndex: segment.chapterIndex, utf16Offset: relative,
-                               progression: Double(absolute) / Double(chapter.total), absoluteUTF16: absolute))
-    }
-
-    private static func likePattern(_ query: String) -> String {
-        let escaped = query
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
-        return "%\(escaped)%"
-    }
-
-    private static func makeSnippet(
-        text: String,
-        matchRange: NSRange,
-        radius: Int = 36
-    ) -> String {
-        let nsText = text as NSString
-        let length = nsText.length
-        guard length > 0 else { return "" }
-
-        let matchStart = min(max(matchRange.location, 0), length)
-        let matchEnd = min(max(NSMaxRange(matchRange), matchStart), length)
-        let rawStart = max(0, matchStart - radius)
-        let rawEnd = min(length, matchEnd + radius)
-
-        var start = rawStart
-        if start > 0, start < length {
-            start = nsText.rangeOfComposedCharacterSequence(at: start).location
-        }
-        var end = rawEnd
-        if end > 0, end < length {
-            end = max(end, NSMaxRange(nsText.rangeOfComposedCharacterSequence(at: end - 1)))
-        }
-
-        let window = nsText.substring(
-            with: NSRange(location: start, length: max(0, end - start))
-        )
-        let normalized = window
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let prefix = start > 0 ? "…" : ""
-        let suffix = end < length ? "…" : ""
-        return prefix + normalized + suffix
-    }
-
-    private static func makeFallbackSnippet(text: String, radius: Int = 36) -> String {
-        let normalized = text
-            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalized.count > radius * 2 else { return normalized }
-        return String(normalized.prefix(radius * 2)) + "…"
     }
 }

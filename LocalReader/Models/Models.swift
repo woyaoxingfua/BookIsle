@@ -315,11 +315,6 @@ struct SearchHit: Identifiable, Hashable {
     let locator: ReadingLocator?
 }
 
-struct SearchSegment {
-    let title: String
-    let text: String
-    let locator: ReadingLocator
-}
 
 enum ReaderTheme: String, Codable, CaseIterable, Hashable {
     case paper

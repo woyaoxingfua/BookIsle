@@ -354,7 +354,7 @@ final class PrivateVaultStore: @unchecked Sendable {
         defer { if activeSession == nil { session.closeAndCleanup() } }
         var staged = [StagedMove]()
         var failures = [String]()
-        // Release chapter and search buffers after each book; retain only file references.
+        // Release chapter buffers after each book; retain only file references.
         for (index, book) in books.enumerated() {
             guard await progress(index) else { break }
             do {
@@ -444,9 +444,8 @@ final class PrivateVaultStore: @unchecked Sendable {
                 progress: bundle.progress,
                 bookmarks: bundle.bookmarks,
                 highlights: bundle.highlights,
-                segments: bundle.segments,
                 txtIndexData: try transferIndex(bundle, from: normalDatabase, url: plainURL),
-                tags: bundle.tags, chapterRule: bundle.chapterRule, indexEnabled: bundle.indexEnabled, privateRules: rules
+                tags: bundle.tags, chapterRule: bundle.chapterRule, privateRules: rules
             )
             try session.database.insertBookBundle(movedBundle)
             return (sourceBook, movedBook)
@@ -516,9 +515,8 @@ final class PrivateVaultStore: @unchecked Sendable {
             progress: bundle.progress,
             bookmarks: bundle.bookmarks,
             highlights: bundle.highlights,
-            segments: bundle.segments,
             txtIndexData: nil,
-            tags: bundle.tags, chapterRule: bundle.chapterRule, indexEnabled: bundle.indexEnabled
+            tags: bundle.tags, chapterRule: bundle.chapterRule
         )
         do {
             movedBundle.txtIndexData = try transferIndex(bundle, from: session.database, url: canonicalURL)

@@ -83,8 +83,8 @@ enum PDFCropCalculator {
     }
 }
 
-// Use a separate document so bitmap rendering never touches PDFView's pages.
-actor PDFCropWorker {
+// A separate document serializes text extraction and cropping away from PDFView.
+actor PDFDocumentWorker {
     private let document: PDFDocument
     init?(url: URL, password: String?) {
         guard let copy = PDFDocument(url: url) else { return nil }
@@ -92,6 +92,12 @@ actor PDFCropWorker {
             guard let password, copy.unlock(withPassword: password) else { return nil }
         }
         document = copy
+    }
+
+    var pageCount: Int { document.pageCount }
+
+    func text(on page: Int) -> String? {
+        autoreleasepool { document.page(at: page)?.string }
     }
 
     func crop(_ index: Int) -> PDFRect? {

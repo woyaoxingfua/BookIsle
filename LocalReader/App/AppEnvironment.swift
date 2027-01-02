@@ -22,7 +22,6 @@ final class AppEnvironment: ObservableObject {
     @Published var alertMessage: String?
     @Published var annotationRevision = 0
     @Published private(set) var searchRevision = 0
-    @Published private(set) var searchIndexRevision = 0
     @Published var lastExportedBackup: URL?
     @Published private(set) var vaultMoveStep: Int?
     @Published var isVaultWorking = false { didSet { finishPendingLockIfIdle() } }
@@ -325,8 +324,7 @@ final class AppEnvironment: ObservableObject {
             for url in urls {
                 guard await MainActor.run(body: { self.vaultSessionID == origin }) else { break }
                 do {
-                    let autoIndex = BookImporter.indexNewBooks
-                    let outcome = try await importer.importFileWithOutcome(at: url, buildSearchIndex: autoIndex)
+                    let outcome = try await importer.importFileWithOutcome(at: url)
                     if outcome.isNew {
                         importedCount += 1
                         addedIDs.append(outcome.book.id)
@@ -456,7 +454,7 @@ final class AppEnvironment: ObservableObject {
                     return true
                 }) else { break }
                 do {
-                    let outcome = try await importer.importFileWithOutcome(at: bookURL, buildSearchIndex: BookImporter.indexNewBooks)
+                    let outcome = try await importer.importFileWithOutcome(at: bookURL)
                     if outcome.isNew {
                         importedCount += 1
                         addedIDs.append(outcome.book.id)
@@ -770,7 +768,7 @@ final class AppEnvironment: ObservableObject {
     }
 
     func updateSearch(query: String) {
-        searchHits = (try? database.searchBooks(query: query)) ?? []
+        searchHits = SearchEngine.metadata(books, query: query)
     }
 
     // MARK: - Annotations
@@ -1350,8 +1348,7 @@ final class AppEnvironment: ObservableObject {
                 defer { try? FileManager.default.removeItem(at: dir) }
                 let url = dir.appendingPathComponent(title + ".txt")
                 try MergeScan.concatenate(parts, into: url, load: load)
-                let outcome = try await importer.importFileWithOutcome(at: url,
-                    buildSearchIndex: BookImporter.indexNewBooks)
+                let outcome = try await importer.importFileWithOutcome(at: url)
                 guard outcome.isNew else { throw LibraryError.importFailed("书库中已有相同的合订本。") }
             }
         }.value
@@ -1896,7 +1893,6 @@ final class AppEnvironment: ObservableObject {
                 candidate = try session.store.openSession(copying: session)
             } else { candidate = nil }
             defer { if let candidate, candidate !== privateSession { candidate.closeAndCleanup() } }
-            let autoIndex = try owner.shouldIndex(book.id)
 
             let newFileName: String
             var wroteNewNormalFile = false
@@ -1935,7 +1931,6 @@ final class AppEnvironment: ObservableObject {
                     newFileHash: newHash,
                     newFileSize: Int64(newData.count),
                     chapters: parsed.chapters,
-                    segments: autoIndex ? parsed.segments : [],
                     txtIndex: txtIndex,
                     newLocator: newLocator,
                     newProgression: fraction,
@@ -1981,11 +1976,7 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    func searchSegmentCount() -> Int {
-        (try? database.searchSegmentCount()) ?? 0
-    }
-
-    func clearSearchIndex() async -> Bool {
+    func compactDatabase() async -> Bool {
         guard !isLibraryBusy else {
             alertMessage = "正在处理书库，请稍候。"
             return false
@@ -1997,7 +1988,7 @@ final class AppEnvironment: ObservableObject {
         defer { isVaultWorking = false }
         do {
             try await Task.detached(priority: .userInitiated) {
-                try owner.clearSearchIndex()
+                try owner.compactDatabase()
             }.value
             guard origin == vaultSessionID, owner === database else { return false }
             if wasPrivate {
@@ -2005,143 +1996,12 @@ final class AppEnvironment: ObservableObject {
             }
             searchRevision &+= 1
             searchHits = []
-            searchIndexRevision += 1
             return true
         } catch {
             if origin == vaultSessionID {
-                alertMessage = "清除搜索索引失败：\(error.localizedDescription)"
+                alertMessage = "压缩数据库失败：\(error.localizedDescription)"
             }
             return false
-        }
-    }
-
-    func rebuildSearchIndex() async -> Int? {
-        guard !isLibraryBusy else {
-            alertMessage = "正在处理书库，请稍候。"
-            return nil
-        }
-        let origin = vaultSessionID
-        let owner = database
-        let wasPrivate = isPrivateMode
-        let snapshotBooks = books + mergedOriginals
-        isVaultWorking = true
-        defer { isVaultWorking = false }
-        do {
-            if !snapshotBooks.isEmpty {
-                for book in snapshotBooks {
-                    if try owner.shouldIndex(book.id) { continue }
-                    guard origin == vaultSessionID, owner === database else { return nil }
-                    if let url = try? readerFileURL(for: book) {
-                        let existingChapters: [TXTChapter]? = book.format == .txt
-                            ? (try? owner.chapters(bookId: book.id))
-                            : nil
-                        if let segments = try? await BookImporter.extractSearchSegments(
-                            for: book, at: url, txtChapters: existingChapters
-                        ), !segments.isEmpty {
-                            try owner.replaceSearchSegments(bookId: book.id, segments: segments)
-                        }
-                    }
-                }
-            }
-            let count = try await Task.detached(priority: .userInitiated) {
-                try owner.rebuildSearchIndex()
-            }.value
-            guard origin == vaultSessionID, owner === database else { return nil }
-            if wasPrivate {
-                guard persistPrivateVaultIfNeeded(showError: true) else { return nil }
-            }
-            searchRevision &+= 1
-            searchHits = []
-            searchIndexRevision += 1
-            return count
-        } catch {
-            if origin == vaultSessionID {
-                alertMessage = "重建搜索索引失败：\(error.localizedDescription)"
-            }
-            return nil
-        }
-    }
-
-    func searchIndexStatus(for bookId: String) -> (enabled: Bool, count: Int) {
-        let enabled = (try? database.shouldIndex(bookId)) ?? false
-        let count = (try? database.searchSegmentCount(bookId: bookId)) ?? 0
-        return (enabled, count)
-    }
-
-    func clearSearchIndex(for book: Book) async -> Bool {
-        guard !isLibraryBusy else {
-            alertMessage = "正在处理书库，请稍候。"
-            return false
-        }
-        let origin = vaultSessionID
-        let owner = database
-        let wasPrivate = isPrivateMode
-        isVaultWorking = true
-        defer { isVaultWorking = false }
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                try owner.clearSearchIndex(bookId: book.id)
-            }.value
-            guard origin == vaultSessionID, owner === database else { throw TXTRevisionError.expired }
-            if wasPrivate {
-                guard persistPrivateVaultIfNeeded(showError: true) else { return false }
-            }
-            searchRevision &+= 1
-            searchHits = []
-            searchIndexRevision += 1
-            return true
-        } catch {
-            if origin == vaultSessionID {
-                alertMessage = "清除本书索引失败：\(error.localizedDescription)"
-            }
-            return false
-        }
-    }
-
-    func rebuildSearchIndex(for book: Book) async -> Int? {
-        guard !isLibraryBusy else {
-            alertMessage = "正在处理书库，请稍候。"
-            return nil
-        }
-        let origin = vaultSessionID
-        let owner = database
-        let wasPrivate = isPrivateMode
-        isVaultWorking = true
-        defer { isVaultWorking = false }
-        do {
-            guard let current = try owner.book(id: book.id),
-                  current.fileHash == book.fileHash,
-                  current.fileName == book.fileName,
-                  current.fileSize == book.fileSize,
-                  current.format == book.format else { throw TXTRevisionError.expired }
-            let url = try readerFileURL(for: current)
-            let existingChapters: [TXTChapter]?
-            if current.format == .txt {
-                existingChapters = try owner.chapters(bookId: current.id)
-            } else {
-                existingChapters = nil
-            }
-            let segments = try await BookImporter.extractSearchSegments(
-                for: current, at: url, txtChapters: existingChapters
-            )
-            try Task.checkCancellation()
-            guard origin == vaultSessionID, owner === database else { throw TXTRevisionError.expired }
-            try await Task.detached(priority: .userInitiated) {
-                try owner.replaceSearchSegments(bookId: current.id, segments: segments, expectedFile: current)
-            }.value
-            guard origin == vaultSessionID, owner === database else { throw TXTRevisionError.expired }
-            if wasPrivate {
-                guard persistPrivateVaultIfNeeded(showError: true) else { return nil }
-            }
-            searchRevision &+= 1
-            searchHits = []
-            searchIndexRevision += 1
-            return segments.count
-        } catch {
-            if origin == vaultSessionID {
-                alertMessage = "建立本书索引失败：\(error.localizedDescription)"
-            }
-            return nil
         }
     }
 
@@ -2536,7 +2396,6 @@ final class AppEnvironment: ObservableObject {
             rulesRevision += 1
             searchRevision &+= 1
             searchHits = []
-            searchIndexRevision += 1
             if isPrivateMode { schedulePrivateVaultPersist() }
             return true
         } catch {

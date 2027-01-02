@@ -534,7 +534,7 @@ private struct VaultBookPicker: View {
                         Text(done < selected.count ? "正在加密第 \(done + 1) / \(selected.count) 本" : "正在保存私密书库")
                             .font(.headline.monospacedDigit())
                         ProgressView(value: Double(done), total: Double(selected.count + 1))
-                        Text(done < selected.count ? "移入正文、封面和阅读记录" : "保存完成后清理普通书架和搜索索引")
+                        Text(done < selected.count ? "移入正文、封面和阅读记录" : "保存完成后清理普通书架中的原记录")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: 260).padding(22)

@@ -112,7 +112,7 @@ extension AppDatabase {
             guard db.changesCount == 1 else { throw TXTAppendDatabaseError.staleBook }
 
             try records.update(in: db, bookID: book.id, shift: revision.comparison.header?.shift ?? 0)
-            try revision.replaceChaptersAndSearch(in: db)
+            try revision.replaceChapters(in: db)
             try Task.checkCancellation()
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM books WHERE id = ?", arguments: [book.id])
             else { throw TXTAppendDatabaseError.staleBook }
@@ -243,7 +243,7 @@ private struct TXTAppendRevision {
         return target
     }
 
-    func replaceChaptersAndSearch(in db: Database) throws {
+    func replaceChapters(in db: Database) throws {
         try db.execute(sql: "DELETE FROM chapters WHERE book_id = ?", arguments: [book.id])
         let chapterSQL = try db.makeStatement(sql: """
             INSERT INTO chapters(book_id, chapter_index, title, start_utf16, length_utf16)
@@ -254,23 +254,6 @@ private struct TXTAppendRevision {
             try chapterSQL.execute(arguments: [
                 book.id, chapter.index, chapter.title, chapter.startUTF16, chapter.lengthUTF16
             ])
-        }
-        // The existing content-table triggers update search_fts on delete and
-        // insert. The same rows also drive the LIKE path for short queries.
-        guard try Bool.fetchOne(db, sql: "SELECT index_enabled FROM books WHERE id = ?", arguments: [book.id]) == true else { return }
-        try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [book.id])
-        let insertSQL = try db.makeStatement(sql: """
-            INSERT INTO search_segments(book_id, segment_index, title, text, locator_json) VALUES (?, ?, ?, ?, ?)
-            """)
-        for (index, segment) in parsed.segments.enumerated() {
-            try Task.checkCancellation()
-            // parsed.segments 已经位于新文件坐标系中，不可再经 rebase() 叠加 header.shift。
-            guard case .verified(let offset, _) = destination.resolve(segment.locator),
-                  let anchor = destination.locator(at: offset) else {
-                throw TXTAppendDatabaseError.invalidChapters
-            }
-            let data = try ReadingLocator.txt(anchor).encoded()
-            try insertSQL.execute(arguments: [book.id, index, segment.title, segment.text, data])
         }
     }
 }

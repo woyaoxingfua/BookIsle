@@ -1350,10 +1350,6 @@ struct BookDetailView: View {
     @State private var showEditMetadata = false
     @State private var showEditTags = false
     @State private var showTXTRules = false
-    @State private var indexEnabled = false
-    @State private var indexSegmentCount = 0
-    @State private var indexWorking = false
-    @State private var indexMessage: String?
 
     private var currentBook: Book? {
         if let book = env.books.first(where: { $0.id == bookId }) {
@@ -1386,10 +1382,6 @@ struct BookDetailView: View {
             }
             .task(id: env.annotationRevision) {
                 refreshAnnotations()
-                refreshIndexStatus()
-            }
-            .task(id: env.searchIndexRevision) {
-                refreshIndexStatus()
             }
             .sheet(item: $sharePayload) { payload in
                 ShareSheet(activityItems: [payload.url], onComplete: {
@@ -1570,32 +1562,6 @@ struct BookDetailView: View {
                 LabeledContent("划线数", value: "\(highlights.count)")
             }
 
-            Section {
-                LabeledContent(
-                    "本书索引",
-                    value: indexEnabled ? "已建立 · \(indexSegmentCount) 条片段" : "未建立"
-                )
-                if indexWorking {
-                    ProgressView("正在处理本书索引…")
-                }
-                Button(indexEnabled ? "重新建立本书索引" : "建立本书索引") {
-                    rebuildIndex(for: book)
-                }
-                .disabled(indexWorking || env.isLibraryBusy)
-                .accessibilityIdentifier("book-index-rebuild")
-                if indexEnabled || indexSegmentCount > 0 {
-                    Button("清除本书索引") { clearIndex(for: book) }
-                        .disabled(indexWorking || env.isLibraryBusy)
-                        .accessibilityIdentifier("book-index-clear")
-                }
-                if let indexMessage {
-                    Text(indexMessage).font(.caption).foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("全文搜索")
-            } footer: {
-                Text("只处理当前书籍，不改动其他书的索引。清除索引不会删除原书、进度、书签、划线或笔记。")
-            }
             if book.format == .txt {
                 Section {
                     Button {
@@ -1659,40 +1625,6 @@ struct BookDetailView: View {
                 }
                 .accessibilityIdentifier("book-detail-delete")
             }
-        }
-    }
-
-    private func refreshIndexStatus() {
-        let status = env.searchIndexStatus(for: bookId)
-        indexEnabled = status.enabled
-        indexSegmentCount = status.count
-    }
-
-    private func rebuildIndex(for book: Book) {
-        guard !indexWorking else { return }
-        indexWorking = true
-        indexMessage = nil
-        Task {
-            defer { indexWorking = false }
-            if let count = await env.rebuildSearchIndex(for: book) {
-                indexMessage = count > 0
-                    ? "本书索引已更新，共 \(count) 条片段。"
-                    : "未提取到可索引正文，本书当前未建立全文索引。"
-            }
-            refreshIndexStatus()
-        }
-    }
-
-    private func clearIndex(for book: Book) {
-        guard !indexWorking else { return }
-        indexWorking = true
-        indexMessage = nil
-        Task {
-            defer { indexWorking = false }
-            if await env.clearSearchIndex(for: book) {
-                indexMessage = "本书索引已清除，原书和阅读记录均已保留。"
-            }
-            refreshIndexStatus()
         }
     }
 

@@ -229,8 +229,12 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: decryptedURL), Data(text.utf8))
         let coverURL = try XCTUnwrap(env.coverURL(for: book))
         XCTAssertNotNil(UIImage(contentsOfFile: coverURL.path))
-        XCTAssertFalse(try env.database.searchContent(query: "蓝色灯塔").isEmpty)
-        XCTAssertFalse(try env.database.searchBooks(query: "秘密之书").isEmpty)
+        let found = try await env.scanBooks("蓝色灯塔")
+        XCTAssertFalse(found.isEmpty)
+        let remaining = try fm.contentsOfDirectory(atPath: decryptedURL.deletingLastPathComponent().path)
+        XCTAssertFalse(remaining.contains { $0.hasPrefix("search-") })
+        XCTAssertTrue(fm.fileExists(atPath: decryptedURL.path))
+        XCTAssertFalse(SearchEngine.metadata(try env.database.fetchBooks(), query: "秘密之书").isEmpty)
 
         let locator = ReadingLocator.txt(TXTLocator(chapterIndex: 0, utf16Offset: 8, progression: 0.42))
         env.saveProgress(bookId: book.id, locator: locator, progression: 0.42)
@@ -246,7 +250,8 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(reopened.id, book.id)
         XCTAssertEqual(reopened.progression, 0.42, accuracy: 0.001)
         XCTAssertEqual(try env.database.loadProgress(bookId: book.id)?.locator, locator)
-        XCTAssertFalse(try env.database.searchContent(query: "银色钥匙").isEmpty)
+        let foundAgain = try await env.scanBooks("银色钥匙")
+        XCTAssertFalse(foundAgain.isEmpty)
         env.lockPrivateVault()
     }
 
@@ -271,7 +276,8 @@ final class PrivateVaultTests: XCTestCase {
             }
             XCTAssertNotNil(env.coverURL(for: book))
         }
-        XCTAssertFalse(try env.database.searchContent(query: "BookIsle").isEmpty)
+        let found = try await env.scanBooks("BookIsle")
+        XCTAssertFalse(found.isEmpty)
         env.lockPrivateVault()
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.privateVaultDir.appendingPathComponent("vault.sqlite").path))
         XCTAssertTrue((try FileManager.default.contentsOfDirectory(atPath: paths.filesDir.path)).isEmpty)
@@ -350,7 +356,8 @@ final class PrivateVaultTests: XCTestCase {
         let fm = FileManager.default
         XCTAssertFalse(fm.fileExists(atPath: paths.fileURL(named: normalBook.fileName).path))
         XCTAssertTrue(fm.fileExists(atPath: paths.privateDatabaseURL.path))
-        XCTAssertTrue(try env.database.searchContent(query: "翡翠钟楼").isEmpty)
+        let found = try await env.scanBooks("翡翠钟楼")
+        XCTAssertTrue(found.isEmpty)
         XCTAssertNil(try env.database.txtIndex(bookId: normalBook.id))
         for file in try fm.contentsOfDirectory(at: paths.databasesDir, includingPropertiesForKeys: nil) {
             let bytes = try Data(contentsOf: file)
@@ -376,7 +383,8 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(try env.database.loadProgress(bookId: privateBook.id)?.locator, locator)
         XCTAssertEqual(try env.database.bookmarks(bookId: privateBook.id).first?.title, "移动书签")
         XCTAssertEqual(try env.database.highlights(bookId: privateBook.id).first?.note, "搬家用笔记")
-        XCTAssertFalse(try env.database.searchContent(query: "翡翠钟楼").isEmpty)
+        let foundAgain = try await env.scanBooks("翡翠钟楼")
+        XCTAssertFalse(foundAgain.isEmpty)
         let decrypted = try env.readerFileURL(for: privateBook)
         XCTAssertEqual(try BookImporter.sha256Hex(of: decrypted), originalHash)
         XCTAssertNotNil(env.coverURL(for: privateBook))
@@ -392,7 +400,8 @@ final class PrivateVaultTests: XCTestCase {
         let restoredIndex = try XCTUnwrap(env.database.txtIndex(bookId: restoredBook.id))
         XCTAssertEqual(restoredIndex.cuts.map(\.utf16), index.cuts.map(\.utf16))
         XCTAssertNotNil(try TXTSource(url: env.readerFileURL(for: restoredBook), index: restoredIndex).index)
-        XCTAssertFalse(try env.database.searchContent(query: "翡翠钟楼").isEmpty)
+        let normalShelfHits = try await env.scanBooks("翡翠钟楼")
+        XCTAssertFalse(normalShelfHits.isEmpty)
         XCTAssertEqual(restoredBook.id, privateBook.id)
         XCTAssertEqual(restoredBook.title, "搬家之书")
         XCTAssertEqual(restoredBook.fileName, "\(originalHash).txt")
@@ -400,7 +409,8 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(try env.database.loadProgress(bookId: restoredBook.id)?.locator, locator)
         XCTAssertEqual(try env.database.bookmarks(bookId: restoredBook.id).first?.title, "移动书签")
         XCTAssertEqual(try env.database.highlights(bookId: restoredBook.id).first?.note, "搬家用笔记")
-        XCTAssertFalse(try env.database.searchContent(query: "翡翠钟楼").isEmpty)
+        let restoredHits = try await env.scanBooks("翡翠钟楼")
+        XCTAssertFalse(restoredHits.isEmpty)
     }
 
     // MARK: - Isolation
@@ -448,9 +458,11 @@ final class PrivateVaultTests: XCTestCase {
             LibraryQuery.apply(books: env.books, sort: .title, filter: .all).map(\.title),
             ["普通之书"]
         )
-        XCTAssertTrue(try env.database.searchBooks(query: "机密").isEmpty)
-        XCTAssertTrue(try env.database.searchContent(query: "紫色密道").isEmpty)
-        XCTAssertTrue(try env.database.searchContent(query: "机密之书").isEmpty)
+        XCTAssertTrue(SearchEngine.metadata(try env.database.fetchBooks(), query: "机密").isEmpty)
+        let found = try await env.scanBooks("紫色密道")
+        XCTAssertTrue(found.isEmpty)
+        let foundAgain = try await env.scanBooks("机密之书")
+        XCTAssertTrue(foundAgain.isEmpty)
 
         env.updateSearch(query: "紫色密道")
         try await Task.sleep(nanoseconds: 550_000_000)
@@ -489,7 +501,8 @@ final class PrivateVaultTests: XCTestCase {
         _ = try await BackupService.restore(from: backupURL, paths: freshPaths, privateVault: freshStore)
         let freshEnv = AppEnvironment(paths: freshPaths, privateVaultStore: freshStore)
         XCTAssertEqual(freshEnv.books.map(\.title), ["普通之书"])
-        XCTAssertTrue(try freshEnv.database.searchContent(query: "紫色密道").isEmpty)
+        let normalShelfHits = try await freshEnv.scanBooks("紫色密道")
+        XCTAssertTrue(normalShelfHits.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: freshPaths.privateVaultDir.path))
         XCTAssertEqual(try freshStore.privateBookCount(), 0)
 
@@ -497,7 +510,8 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(try store.privateBookCount(), 1)
         try env.enterPrivateVault()
         XCTAssertEqual(env.books.map(\.title), ["机密之书"])
-        XCTAssertFalse(try env.database.searchContent(query: "紫色密道").isEmpty)
+        let restoredHits = try await env.scanBooks("紫色密道")
+        XCTAssertFalse(restoredHits.isEmpty)
         env.lockPrivateVault()
     }
 
@@ -588,7 +602,8 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(try target.database.loadProgress(bookId: original.id)?.progression, 0.4)
         XCTAssertEqual(target.bookmarks(for: original.id).map(\.title), ["灯塔"])
         XCTAssertEqual(try Data(contentsOf: target.readerFileURL(for: original)), privateData)
-        XCTAssertFalse(try target.database.searchContent(query: "灯塔后").isEmpty)
+        let found = try await target.scanBooks("灯塔后")
+        XCTAssertFalse(found.isEmpty)
         target.lockPrivateVault()
         XCTAssertEqual(target.books.map(\.id), [normal.id])
     }
@@ -686,7 +701,8 @@ final class PrivateVaultTests: XCTestCase {
         XCTAssertEqual(try restoredEnv.database.loadProgress(bookId: restoredPrivate.id)?.progression ?? -1, 0.75, accuracy: 0.001)
         XCTAssertEqual(try restoredEnv.database.bookmarks(bookId: restoredPrivate.id).first?.title, "私密书签")
         XCTAssertEqual(try restoredEnv.database.highlights(bookId: restoredPrivate.id).first?.note, "私密笔记")
-        XCTAssertFalse(try restoredEnv.database.searchContent(query: "紫色密道").isEmpty)
+        let found = try await restoredEnv.scanBooks("紫色密道")
+        XCTAssertFalse(found.isEmpty)
         let decryptedURL = try restoredEnv.readerFileURL(for: restoredPrivate)
         XCTAssertEqual(try BookImporter.sha256Hex(of: decryptedURL), privateBook.fileHash)
         restoredEnv.lockPrivateVault()
@@ -805,7 +821,8 @@ final class PrivateVaultTests: XCTestCase {
         try reopenedEnv.enterPrivateVault()
         XCTAssertEqual(reopenedEnv.books.map(\.title), ["原有私密书"])
         XCTAssertEqual(reopenedEnv.books.first?.id, originalPrivateBook.id)
-        XCTAssertFalse(try reopenedEnv.database.searchContent(query: "翡翠湖面").isEmpty)
+        let found = try await reopenedEnv.scanBooks("翡翠湖面")
+        XCTAssertFalse(found.isEmpty)
         reopenedEnv.lockPrivateVault()
     }
 }

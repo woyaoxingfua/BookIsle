@@ -56,7 +56,7 @@ final class Library250Tests: XCTestCase {
         try session.persist()
         XCTAssertEqual(try Data(contentsOf: store.encryptedDatabaseURL), first)
         let generation = session.writeGeneration
-        try session.database.clearSearchIndex()
+        try session.database.compactDatabase()
         try session.database.dbQueue.write { db in
             try db.execute(sql: "CREATE TABLE dirty_test (value INTEGER)")
             try db.execute(sql: "INSERT INTO dirty_test VALUES (1)")
@@ -99,7 +99,7 @@ final class Library250Tests: XCTestCase {
         XCTAssertEqual(env.highlights(for: newer.id).first?.note, "摘录")
         XCTAssertEqual(env.bookmarks(for: newer.id).first?.title, "旧页")
         XCTAssertEqual(env.mergedOriginals.map(\.id), [old.id])
-        XCTAssertEqual(try env.database.searchBooks(query: "长夜").count, 1)
+        XCTAssertEqual(SearchEngine.metadata(env.books, query: "长夜").count, 1)
         let saved = try env.database.loadProgress(bookId: newer.id)
         guard case let .txt(txt)? = saved?.locator else { return XCTFail("进度缺失") }
         XCTAssertEqual(txt.currentAbsoluteUTF16, start)
@@ -170,12 +170,8 @@ final class Library250Tests: XCTestCase {
         XCTAssertNil(blocked)
         XCTAssertEqual(try env.database.book(id: book.id)?.fileHash, book.fileHash)
         XCTAssertEqual(env.highlights(for: book.id).first?.quote, "批注")
-        let keyName = "autoIndexSearchOnImport"
-        let previous = UserDefaults.standard.object(forKey: keyName)
-        defer { UserDefaults.standard.set(previous, forKey: keyName) }
-        UserDefaults.standard.set(false, forKey: keyName)
         let count = await env.commitPermanentTXTReplace(book: book, find: "夜雨", replace: "风", isRegex: false)
-        XCTAssertGreaterThan(try env.database.searchSegmentCount(), 0)
+        try env.database.assertNoSearchCorpus()
         XCTAssertEqual(count, 28)
         let current = try XCTUnwrap(env.books.first)
         let records = try await env.database.exportTransferRecords(for: current, progress: true, bookmarks: true, highlights: true)
@@ -185,64 +181,33 @@ final class Library250Tests: XCTestCase {
         XCTAssertEqual(records.highlights.first?.note, "原笔记")
     }
 
-    func testSingleBookSearchIndexBuildRebuildAndClearAreIsolated() async throws {
+    func testSearchScopeAndExplicitContentScan() async throws {
         let env = try makeEnv()
         let first = try await add(env, "索引甲", "第一章 开始\n云雀独有标记\n正文\n")
         let second = try await add(env, "索引乙", "第二章 开始\n海豚独有标记\n正文\n")
-        try env.database.clearSearchIndex()
         env.reloadBooks()
-
-        let firstResult = await env.rebuildSearchIndex(for: first)
-        let firstCount = try XCTUnwrap(firstResult)
-        XCTAssertGreaterThan(firstCount, 0)
-        var firstStatus = env.searchIndexStatus(for: first.id)
-        var secondStatus = env.searchIndexStatus(for: second.id)
-        XCTAssertTrue(firstStatus.enabled)
-        XCTAssertEqual(firstStatus.count, firstCount)
-        XCTAssertFalse(secondStatus.enabled)
-        XCTAssertEqual(secondStatus.count, 0)
-        XCTAssertEqual(try env.database.searchContent(query: "云雀独有").map(\.bookId), [first.id])
-        XCTAssertTrue(try env.database.searchContent(query: "海豚独有").isEmpty)
-
-        let rebuilt = await env.rebuildSearchIndex(for: first)
-        XCTAssertNotNil(rebuilt)
-        XCTAssertEqual(env.searchIndexStatus(for: first.id).count, firstCount)
-        XCTAssertEqual(env.searchIndexStatus(for: second.id).count, 0)
-        let cleared = await env.clearSearchIndex(for: first)
-        XCTAssertTrue(cleared)
-        firstStatus = env.searchIndexStatus(for: first.id)
-        XCTAssertFalse(firstStatus.enabled)
-        XCTAssertEqual(firstStatus.count, 0)
-        let secondResult = await env.rebuildSearchIndex(for: second)
-        XCTAssertNotNil(secondResult)
-        secondStatus = env.searchIndexStatus(for: second.id)
-        XCTAssertTrue(secondStatus.enabled)
-        XCTAssertGreaterThan(secondStatus.count, 0)
-        XCTAssertTrue(try env.database.searchContent(query: "云雀独有").isEmpty)
-        XCTAssertEqual(try env.database.searchContent(query: "海豚独有").map(\.bookId), [second.id])
+        env.updateSearch(query: "云雀独有")
+        XCTAssertTrue(env.searchHits.isEmpty)
+        let found = try await env.scanBooks("云雀独有", bookId: first.id)
+        XCTAssertEqual(found.map(\.bookId), [first.id])
+        let absent = try await env.scanBooks("海豚独有", bookId: first.id)
+        XCTAssertTrue(absent.isEmpty)
+        let other = try await env.scanBooks("海豚独有")
+        XCTAssertEqual(other.map(\.bookId), [second.id])
     }
 
-    func testSingleBookSearchIndexSurvivesPrivateVaultReopen() async throws {
+    func testSearchSurvivesPrivateVaultReopen() async throws {
         let env = try makeEnv()
         let source = try await add(env, "私密索引", "第一章 开始\n仅这本书可检索\n正文\n")
         let moved = await env.moveBookToPrivate(bookId: source.id)
         XCTAssertTrue(moved)
         try env.enterPrivateVault()
         let book = try XCTUnwrap(env.books.first { $0.id == source.id })
-        let count = await env.rebuildSearchIndex(for: book)
-        let countValue = try XCTUnwrap(count)
         env.lockPrivateVault()
         try env.enterPrivateVault()
-        var status = env.searchIndexStatus(for: book.id)
-        XCTAssertTrue(status.enabled)
-        XCTAssertEqual(status.count, countValue)
-        let cleared = await env.clearSearchIndex(for: book)
-        XCTAssertTrue(cleared)
-        env.lockPrivateVault()
-        try env.enterPrivateVault()
-        status = env.searchIndexStatus(for: book.id)
-        XCTAssertFalse(status.enabled)
-        XCTAssertEqual(status.count, 0)
+        let hits = try await env.scanBooks("仅这本书可检索")
+        XCTAssertEqual(hits.map(\.bookId), [book.id])
+        try env.database.assertNoSearchCorpus()
         env.lockPrivateVault()
     }
 
@@ -264,7 +229,7 @@ final class Library250Tests: XCTestCase {
         XCTAssertEqual(try TXTParser.decode(data: data), "前 星河 后\n")
     }
 
-    func testSingleBookTXTIndexRebuildUsesCustomChapters() async throws {
+    func testSourceSearchUsesCustomChapters() async throws {
         let env = try makeEnv()
         let unique = "独有锚点词九九"
         let chapterOne = "【第1幕】甲\n" + String(repeating: "山间薄雾缓缓升起，溪水绕过青石。\n", count: 12)
@@ -273,48 +238,28 @@ final class Library250Tests: XCTestCase {
             + unique + "\n"
             + String(repeating: "暮色降临灯火渐明，行人踏上归途。\n", count: 6)
         let book = try await add(env, "自定义分章索引", chapterOne + chapterTwo)
-        if !env.searchIndexStatus(for: book.id).enabled {
-            let initial = await env.rebuildSearchIndex(for: book)
-            XCTAssertNotNil(initial)
-        }
-        XCTAssertTrue(env.searchIndexStatus(for: book.id).enabled)
-
         let config = TXTChapterRuleConfig(mode: .custom, customPattern: #"^【第[0-9]+幕】.*$"#)
-        let revisionBefore = env.searchIndexRevision
+        let revisionBefore = env.searchRevision
         let applied = await env.applyChapterRule(config, to: book)
         XCTAssertTrue(applied)
         XCTAssertEqual(env.chapterConfig(for: book.id), config)
-        XCTAssertEqual(env.searchIndexRevision, revisionBefore + 1)
+        XCTAssertEqual(env.searchRevision, revisionBefore + 1)
 
-        let rebuildCount = await env.rebuildSearchIndex(for: book)
-        let count = try XCTUnwrap(rebuildCount)
-        XCTAssertGreaterThan(count, 0)
         let text = try TXTParser.normalizedText(contentsOf: env.readerFileURL(for: book))
         let expectedChapters = TXTChapterDetector.detect(in: text, config: config).chapters
-        let expectedSegments = TXTParser.makeSearchSegments(text: text, chapters: expectedChapters)
         XCTAssertEqual(expectedChapters.map(\.title), ["【第1幕】甲", "【第2幕】乙"])
-        XCTAssertEqual(count, expectedSegments.count)
-        XCTAssertEqual(env.searchIndexStatus(for: book.id).count, expectedSegments.count)
 
         for chapter in expectedChapters {
-            let chapterHits = try env.database.searchContent(query: chapter.title, bookId: book.id)
+            let chapterHits = try await env.scanBooks(chapter.title, bookId: book.id)
             XCTAssertFalse(chapterHits.isEmpty)
             XCTAssertEqual(Set(chapterHits.map(\.title)), Set([chapter.title]))
         }
-        let hits = try env.database.searchContent(query: unique, bookId: book.id)
+        let hits = try await env.scanBooks(unique, bookId: book.id)
         let hit = try XCTUnwrap(hits.first)
         XCTAssertEqual(hit.title, "【第2幕】乙")
         guard case let .txt(locator)? = hit.locator else { return XCTFail("缺少 TXT 定位") }
         let expectedOffset = (text as NSString).range(of: unique).location
         XCTAssertEqual(locator.currentAbsoluteUTF16, expectedOffset)
-    }
-
-    func testEmptySearchSegmentsKeepIndexDisabled() async throws {
-        let env = try makeEnv()
-        let book = try await add(env, "空索引", "第一章 开始\n正文\n")
-        try env.database.replaceSearchSegments(bookId: book.id, segments: [])
-        XCTAssertFalse(try env.database.shouldIndex(book.id))
-        XCTAssertEqual(try env.database.searchSegmentCount(bookId: book.id), 0)
     }
 
     func testOversizeImportRejectedBeforeCopy() async throws {
@@ -869,18 +814,18 @@ extension Library250Tests {
             if i <= 11 { ids.append(b.id) }
         }
         let normal = env.database
-        let indexed = try normal.searchSegmentCount()
         try env.enterPrivateVault()
         let start = Date()
         let ok = await env.batchMoveBooksToPrivate(ids: ids)
-        print("LR32 PROBE eleven seconds=\(Date().timeIntervalSince(start)) bytesEach=\(core.utf8.count*5) indexed=\(indexed) fts=\(normal.ftsEnabled)")
+        print("LR32 PROBE eleven seconds=\(Date().timeIntervalSince(start)) bytesEach=\(core.utf8.count*5)")
         XCTAssertTrue(ok)
         XCTAssertEqual(try normal.bookCount(), 1)
         XCTAssertEqual(Set(env.books.map(\.id)), Set(ids))
         env.lockPrivateVault()
         try env.enterPrivateVault()
         XCTAssertEqual(Set(env.books.map(\.id)), Set(ids))
-        XCTAssertEqual(try normal.searchSegmentCount() + env.database.searchSegmentCount(), indexed)
+        try normal.assertNoSearchCorpus()
+        try env.database.assertNoSearchCorpus()
     }
 }
 

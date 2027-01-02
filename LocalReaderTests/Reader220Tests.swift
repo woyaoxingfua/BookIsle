@@ -35,7 +35,7 @@ final class Reader220Tests: XCTestCase {
             lastOpenedAt: nil,
             progression: 0.25
         )
-        try db.insertImportedBook(book: book, chapters: [], segments: [])
+        try db.insertImportedBook(book: book, chapters: [])
     }
 
     func testActiveReadingTimerNormalAndBackgroundGapIgnored() {

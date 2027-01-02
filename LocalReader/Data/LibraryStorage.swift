@@ -9,7 +9,7 @@ enum LibraryStorage {
     enum Kind: String, CaseIterable, Sendable {
         case originals = "书籍原件"
         case covers = "书架封面"
-        case database = "数据库与索引"
+        case database = "数据库"
         case fonts = "字体"
         case rules = "排版规则"
         case pending = "更新暂存与恢复记录"

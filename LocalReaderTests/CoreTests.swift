@@ -124,10 +124,13 @@ final class CoreTests: XCTestCase {
         let chapters = try database.chapters(bookId: book.id)
         XCTAssertEqual(chapters.map(\.title), ["第一章 开始", "第二章 继续"])
 
-        XCTAssertFalse(try database.searchContent(query: "春江").isEmpty)
-        XCTAssertFalse(try database.searchContent(query: "春江潮").isEmpty)
-        XCTAssertFalse(try database.searchContent(query: "星河样本").isEmpty)
-        XCTAssertFalse(try database.searchBooks(query: "测试之书").isEmpty)
+        let found = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "春江")
+        XCTAssertFalse(found.isEmpty)
+        let foundAgain = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "春江潮")
+        XCTAssertFalse(foundAgain.isEmpty)
+        let sampleHits = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "星河样本")
+        XCTAssertFalse(sampleHits.isEmpty)
+        XCTAssertFalse(SearchEngine.metadata(try database.fetchBooks(), query: "测试之书").isEmpty)
 
         let locator = ReadingLocator.txt(TXTLocator(chapterIndex: 1, utf16Offset: 4, progression: 0.62))
         try database.saveProgress(bookId: book.id, locator: locator, progression: 0.62, markOpened: true)
@@ -228,9 +231,9 @@ final class CoreTests: XCTestCase {
         let epub = try XCTUnwrap(books.first(where: { $0.format == .epub }))
         XCTAssertEqual(epub.title, "微光小书")
         XCTAssertEqual(epub.author, "书屿")
-        let epubHits2 = try database.searchContent(query: "微光")
+        let epubHits2 = try await database.scanFile(paths.fileURL(named: epub.fileName), book: epub, query: "微光")
         XCTAssertFalse(epubHits2.isEmpty)
-        let epubHitsLong = try database.searchContent(query: "石板路")
+        let epubHitsLong = try await database.scanFile(paths.fileURL(named: epub.fileName), book: epub, query: "石板路")
         XCTAssertFalse(epubHitsLong.isEmpty)
         if let locator = epubHitsLong.first?.locator {
             guard case let .epub(data) = locator else {
@@ -241,7 +244,7 @@ final class CoreTests: XCTestCase {
 
         let pdf = try XCTUnwrap(books.first(where: { $0.format == .pdf }))
         XCTAssertEqual(pdf.title, "星河样本")
-        let pdfHits = try database.searchContent(query: "北极星")
+        let pdfHits = try await database.scanFile(paths.fileURL(named: pdf.fileName), book: pdf, query: "北极星")
         XCTAssertEqual(pdfHits.first?.format, .pdf)
         if let locator = pdfHits.first?.locator {
             guard case let .pdf(pdfLocator) = locator else {
@@ -252,7 +255,8 @@ final class CoreTests: XCTestCase {
 
         let txt = try XCTUnwrap(books.first(where: { $0.format == .txt }))
         XCTAssertEqual(try database.chapters(bookId: txt.id).count, 3)
-        XCTAssertFalse(try database.searchContent(query: "灯塔").isEmpty)
+        let found = try await database.scanFile(paths.fileURL(named: txt.fileName), book: txt, query: "灯塔")
+        XCTAssertFalse(found.isEmpty)
     }
 
     func testEPUBSearchLocatorsPointToMatchingContent() async throws {
@@ -262,18 +266,18 @@ final class CoreTests: XCTestCase {
         let epubURL = try XCTUnwrap(urls.first(where: { $0.pathExtension == "epub" }))
         let book = try await importer.importFile(at: epubURL)
 
-        let localReaderHits = try database.searchContent(query: "BookIsle", bookId: book.id)
+        let localReaderHits = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "BookIsle")
         let localReaderData = try XCTUnwrap(localReaderHits.first?.locator?.epubData)
         let localReaderJSON = try XCTUnwrap(String(data: localReaderData, encoding: .utf8))
         XCTAssertTrue(localReaderJSON.contains("chapter2.xhtml"))
 
-        let rainHits = try database.searchContent(query: "窗外的雨", bookId: book.id)
+        let rainHits = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "窗外的雨")
         let rainData = try XCTUnwrap(rainHits.first?.locator?.epubData)
         let rainJSON = try XCTUnwrap(String(data: rainData, encoding: .utf8))
         XCTAssertTrue(rainJSON.contains("chapter1.xhtml"))
     }
 
-    func testSearchBoundaryAndStorageBaseline() async throws {
+    func testSearchBoundaryAndStorage() async throws {
         let (paths, database) = try makeLibrary()
         let heading = "第一章 起点\n"
         let prefix = heading + String(repeating: "甲", count: 799 - heading.utf16.count)
@@ -282,13 +286,12 @@ final class CoreTests: XCTestCase {
         let start = Date()
         let book = try await BookImporter(paths: paths, database: database).importFile(at: input)
         let elapsed = Date().timeIntervalSince(start)
-        let count = try database.searchSegmentCount()
-        let boundary = try database.searchContent(query: "春江潮", bookId: book.id)
-        let repeated = try database.searchContent(query: "星河", bookId: book.id)
-        print("SearchBaseline import=\(elapsed) segments=\(count) boundary=\(boundary.count) repeated=\(repeated.count)")
-        XCTAssertGreaterThan(count, 0)
-        XCTAssertTrue(boundary.isEmpty)
-        XCTAssertEqual(repeated.count, 6)
+        try database.assertNoSearchCorpus()
+        let boundary = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "春江潮")
+        let repeated = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "星河")
+        print("SearchAfter import=\(elapsed) segments=0 boundary=\(boundary.count) repeated=\(repeated.count)")
+        XCTAssertEqual(boundary.count, 1)
+        XCTAssertEqual(repeated.count, 10)
     }
 
     func testTXTSearchLocatorsAreAccurateAcrossChunks() async throws {
@@ -310,7 +313,7 @@ final class CoreTests: XCTestCase {
         let importer = BookImporter(paths: paths, database: database)
         let book = try await importer.importFile(at: inputURL)
 
-        let hits = try database.searchContent(query: "目标样本词", bookId: book.id)
+        let hits = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: "目标样本词")
         XCTAssertEqual(hits.count, 2)
         var actualOffsets: [Int] = []
         for hit in hits {
@@ -938,7 +941,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(expectedOffsets.count, 3)
 
         for query in ["星河", term] {
-            let hits = try database.searchContent(query: query, bookId: book.id)
+            let hits = try await database.scanFile(paths.fileURL(named: book.fileName), book: book, query: query)
             XCTAssertEqual(hits.count, 3)
             XCTAssertEqual(Set(hits.map(\.id)).count, 3)
             let offsets = hits.compactMap { hit -> Int? in

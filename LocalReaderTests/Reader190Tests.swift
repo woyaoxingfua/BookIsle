@@ -26,7 +26,7 @@ final class Reader190Tests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
 
         let db = try AppDatabase(url: root.appendingPathComponent("library.sqlite"))
-        try db.insertImportedBook(book: makeBook(id: "b1", title: "三体"), chapters: [], segments: [])
+        try db.insertImportedBook(book: makeBook(id: "b1", title: "三体"), chapters: [])
         try db.setTags([" 科幻 ", "科幻", "经典", ""], forBookId: "b1")
 
         XCTAssertEqual(try db.tags(forBookId: "b1"), ["科幻", "经典"])
@@ -46,8 +46,8 @@ final class Reader190Tests: XCTestCase {
         calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
 
         let db = try AppDatabase(url: root.appendingPathComponent("library.sqlite"))
-        try db.insertImportedBook(book: makeBook(id: "b1", title: "科幻巨作"), chapters: [], segments: [])
-        try db.insertImportedBook(book: makeBook(id: "b2", title: "散文集"), chapters: [], segments: [])
+        try db.insertImportedBook(book: makeBook(id: "b1", title: "科幻巨作"), chapters: [])
+        try db.insertImportedBook(book: makeBook(id: "b2", title: "散文集"), chapters: [])
         try db.setTags(["科幻"], forBookId: "b1")
         try db.setTags(["散文"], forBookId: "b2")
 

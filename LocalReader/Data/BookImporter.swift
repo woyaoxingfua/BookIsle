@@ -23,10 +23,6 @@ final class LocalOnlyHTTPClient: HTTPClient {
 }
 
 final class BookImporter: @unchecked Sendable {
-    static var indexNewBooks: Bool {
-        UserDefaults.standard.object(forKey: "autoIndexSearchOnImport") as? Bool ?? true
-    }
-
     private let paths: LibraryPaths
     private let database: AppDatabase
     private let privateVault: PrivateVaultStore?
@@ -37,12 +33,12 @@ final class BookImporter: @unchecked Sendable {
         self.privateVault = privateVault
     }
 
-    func importFile(at sourceURL: URL, buildSearchIndex: Bool = BookImporter.indexNewBooks) async throws -> Book {
-        let outcome = try await importFileWithOutcome(at: sourceURL, buildSearchIndex: buildSearchIndex)
+    func importFile(at sourceURL: URL) async throws -> Book {
+        let outcome = try await importFileWithOutcome(at: sourceURL)
         return outcome.book
     }
 
-    func importFileWithOutcome(at sourceURL: URL, buildSearchIndex: Bool = BookImporter.indexNewBooks) async throws -> ImportOutcome {
+    func importFileWithOutcome(at sourceURL: URL) async throws -> ImportOutcome {
         let accessing = sourceURL.startAccessingSecurityScopedResource()
         defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
 
@@ -89,19 +85,18 @@ final class BookImporter: @unchecked Sendable {
         switch format {
         case .txt:
             let data = try Data(contentsOf: stagingURL, options: .mappedIfSafe)
-            let result = try TXTParser.parse(data: data, fileName: sourceURL.lastPathComponent, buildSearchIndex: buildSearchIndex)
+            let result = try TXTParser.parse(data: data, fileName: sourceURL.lastPathComponent)
             txtIndex = TXTBlockIndex.build(data: data, normalized: result.text)
             parsed = ParsedImport(
                 title: result.title,
                 author: result.author,
                 cover: nil,
-                chapters: result.chapters,
-                segments: result.segments
+                chapters: result.chapters
             )
         case .pdf:
-            parsed = try parsePDF(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent, buildSearchIndex: buildSearchIndex)
+            parsed = try parsePDF(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent)
         case .epub:
-            parsed = try await parseEPUB(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent, buildSearchIndex: buildSearchIndex)
+            parsed = try await parseEPUB(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent)
         }
 
         let title = parsed.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -175,7 +170,7 @@ final class BookImporter: @unchecked Sendable {
         )
 
         do {
-            try database.insertImportedBook(book: book, chapters: parsed.chapters, segments: parsed.segments, txtIndex: txtIndex, indexEnabled: buildSearchIndex)
+            try database.insertImportedBook(book: book, chapters: parsed.chapters, txtIndex: txtIndex)
         } catch {
             if let privateVault {
                 privateVault.removeEncryptedFile(named: storedFileName)
@@ -201,20 +196,18 @@ final class BookImporter: @unchecked Sendable {
 
     // MARK: - PDF
 
-    private func parsePDF(url: URL, fallbackTitle: String, buildSearchIndex: Bool) throws -> ParsedImport {
+    private func parsePDF(url: URL, fallbackTitle: String) throws -> ParsedImport {
         guard let document = PDFDocument(url: url) else {
             throw LibraryError.invalidPDF
         }
         if document.isLocked {
-            // Encrypted PDFs are imported with a placeholder cover and no
-            // search index; the reader asks for the password when opened and
+            // Encrypted PDFs are imported with a placeholder cover only; the reader asks for the password when opened and
             // unlocks the PDF in memory without modifying library state.
             return ParsedImport(
                 title: fallbackTitle.isEmpty ? "未命名" : fallbackTitle,
                 author: "未知作者",
                 cover: nil,
-                chapters: [],
-                segments: []
+                chapters: []
             )
         }
         guard document.pageCount > 0 else {
@@ -230,22 +223,7 @@ final class BookImporter: @unchecked Sendable {
         let author = metaAuthor.isEmpty ? "未知作者" : metaAuthor
         let cover = document.page(at: 0)?.thumbnail(of: CGSize(width: 600, height: 900), for: .mediaBox)
 
-        guard buildSearchIndex else { return ParsedImport(title: title, author: author, cover: cover, chapters: [], segments: []) }
-        var segments: [SearchSegment] = []
-        let count = document.pageCount
-        for index in 0..<count {
-            guard let page = document.page(at: index) else { continue }
-            let text = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            segments.append(
-                SearchSegment(
-                    title: "第 \(index + 1) 页",
-                    text: text,
-                    locator: .pdf(PDFLocator(pageIndex: index, progression: Double(index) / Double(max(count, 1))))
-                )
-            )
-        }
-        return ParsedImport(title: title, author: author, cover: cover, chapters: [], segments: segments)
+        return ParsedImport(title: title, author: author, cover: cover, chapters: [])
     }
 
     // MARK: - EPUB
@@ -294,7 +272,7 @@ final class BookImporter: @unchecked Sendable {
         return publication
     }
 
-    private func parseEPUB(url: URL, fallbackTitle: String, buildSearchIndex: Bool) async throws -> ParsedImport {
+    private func parseEPUB(url: URL, fallbackTitle: String) async throws -> ParsedImport {
         let publication = try await Self.openEPUB(url: url)
         let rawTitle = publication.metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = rawTitle.isEmpty ? fallbackTitle : rawTitle
@@ -307,28 +285,7 @@ final class BookImporter: @unchecked Sendable {
             cover = image
         }
 
-        var segments: [SearchSegment] = []
-        if buildSearchIndex, let content = publication.content() {
-            let elements = await content.elements()
-            for element in elements {
-                guard
-                    let textual = element as? TextualContentElement,
-                    let raw = textual.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                    !raw.isEmpty
-                else { continue }
-                let locatorData = try element.locator.jsonData()
-                let rawTitle = element.locator.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                segments.append(
-                    SearchSegment(
-                        title: rawTitle.isEmpty ? "正文" : rawTitle,
-                        text: raw,
-                        locator: .epub(data: locatorData)
-                    )
-                )
-            }
-        }
-
-        return ParsedImport(title: title, author: author, cover: cover, chapters: [], segments: segments)
+        return ParsedImport(title: title, author: author, cover: cover, chapters: [])
     }
 
     /// Safely attaches an imported custom cover image (e.g. from PureLibro `customCovers/`)
@@ -372,75 +329,6 @@ final class BookImporter: @unchecked Sendable {
         }
     }
 
-    /// Extracts full-text search segments from an already-imported book file (used when rebuilding cleared indexes).
-    static func extractSearchSegments(
-        for book: Book,
-        at fileURL: URL,
-        txtChapters: [TXTChapter]? = nil
-    ) async throws -> [SearchSegment] {
-        switch book.format {
-        case .txt:
-            if let chapters = txtChapters, !chapters.isEmpty {
-                // 使用当前自定义章节生成搜索分段，避免回退到默认分章。
-                let text = try TXTParser.normalizedText(contentsOf: fileURL)
-                return TXTParser.makeSearchSegments(text: text, chapters: chapters)
-            }
-            let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
-            let result = try TXTParser.parse(data: data, fileName: book.fileName)
-            return result.segments
-        case .pdf:
-            guard let document = PDFDocument(url: fileURL) else { return [] }
-            let count = document.pageCount
-            var segments: [SearchSegment] = []
-            for index in 0..<count {
-                let text = document.page(at: index)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard !text.isEmpty else { continue }
-                segments.append(
-                    SearchSegment(
-                        title: "第 \(index + 1) 页",
-                        text: text,
-                        locator: .pdf(PDFLocator(pageIndex: index, progression: Double(index) / Double(max(count, 1))))
-                    )
-                )
-            }
-            return segments
-        case .epub:
-            let httpClient = LocalOnlyHTTPClient()
-            let retriever = AssetRetriever(httpClient: httpClient)
-            let parser = DefaultPublicationParser(
-                httpClient: httpClient,
-                assetRetriever: retriever,
-                pdfFactory: DefaultPDFDocumentFactory()
-            )
-            let opener = PublicationOpener(parser: parser)
-            guard let absoluteURL = AnyURL(url: fileURL).absoluteURL else { return [] }
-            guard case let .success(asset) = await retriever.retrieve(
-                url: absoluteURL,
-                hints: FormatHints(mediaType: .epub)
-            ) else { return [] }
-            guard case let .success(publication) = await opener.open(asset: asset, allowUserInteraction: false),
-                  !publication.isRestricted,
-                  let content = publication.content() else { return [] }
-            let elements = await content.elements()
-            var segments: [SearchSegment] = []
-            for element in elements {
-                guard let textual = element as? TextualContentElement,
-                      let raw = textual.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !raw.isEmpty else { continue }
-                let locatorData = try element.locator.jsonData()
-                let rawTitle = element.locator.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                segments.append(
-                    SearchSegment(
-                        title: rawTitle.isEmpty ? "正文" : rawTitle,
-                        text: raw,
-                        locator: .epub(data: locatorData)
-                    )
-                )
-            }
-            return segments
-        }
-    }
-
     // MARK: - Helpers
 
     private struct ParsedImport {
@@ -448,7 +336,6 @@ final class BookImporter: @unchecked Sendable {
         let author: String
         let cover: UIImage?
         let chapters: [TXTChapter]
-        let segments: [SearchSegment]
     }
 
     static func sha256Hex(of url: URL) throws -> String {

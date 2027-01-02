@@ -399,6 +399,13 @@ final class LocalReaderUITests: XCTestCase {
         }
     }
 
+    func testPDFSearchFromReader() {
+        openBook("pdf")
+        searchCurrentBook("BookIsle")
+        XCTAssertTrue(element("reader-progress-label").waitForExistence(timeout: 8))
+        closeReader()
+    }
+
     func testGlobalSearchFiltersAndOpensResult() {
         XCTAssertTrue(app.navigationBars["我的书架"].waitForExistence(timeout: 15))
         let searchField = app.searchFields.firstMatch
@@ -577,7 +584,7 @@ final class LocalReaderUITests: XCTestCase {
         let total = element("storage-total")
         XCTAssertTrue(total.waitForExistence(timeout: 10))
         XCTAssertTrue(app.staticTexts["书籍原件"].exists)
-        XCTAssertTrue(app.staticTexts["数据库与索引"].exists)
+        XCTAssertTrue(app.staticTexts["数据库"].exists)
         XCTAssertFalse(app.staticTexts["加密文件"].exists)
         captureScreenshot(named: "library-storage")
         tap(element("storage-refresh"))
