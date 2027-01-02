@@ -105,6 +105,20 @@ final class PrivateVaultSession: @unchecked Sendable {
         return url
     }
 
+    /// Search owns this file only for the duration of one scan. Never evict a reader's live URL.
+    func temporarySearchURL(for book: Book) throws -> URL {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw TXTRevisionError.expired }
+        try Task.checkCancellation()
+        let data = try store.decryptFile(named: book.fileName, in: store.filesDir)
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: readerDirectory, withIntermediateDirectories: true)
+        let url = readerDirectory.appendingPathComponent("search-\(UUID().uuidString).\(book.format.rawValue)")
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        return url
+    }
+
     func invalidateDecryptedBook(fileName: String) {
         lock.lock()
         let removed = decryptedFiles.removeValue(forKey: fileName)

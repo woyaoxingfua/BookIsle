@@ -406,6 +406,7 @@ final class LocalReaderUITests: XCTestCase {
         searchField.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         searchField.typeText("BookIsle")
 
+        tap(element("search-all-content"), timeout: 6)
         let hit = element("global-search-hit")
         XCTAssertTrue(hit.waitForExistence(timeout: 12), "全局搜索没有返回结果")
         XCTAssertTrue(element("global-search-filter-all").exists)

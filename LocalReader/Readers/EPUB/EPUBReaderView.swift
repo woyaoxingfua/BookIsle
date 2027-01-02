@@ -239,6 +239,7 @@ final class EPUBReaderViewController: UIViewController, EPUBNavigatorDelegate, E
             let result = try await EPUBPublicationLoader.open(fileURL: fileURL, initialLocator: initialLocator)
             guard !Task.isCancelled else { return }
             self.publication = result.publication
+            center.searchPublication = result.publication
             isFixedLayout = result.isFixedLayout
             center.epubIsFixedLayout = isFixedLayout
             EPUBNavigatorViewController.contentRuleLists = result.contentRuleLists

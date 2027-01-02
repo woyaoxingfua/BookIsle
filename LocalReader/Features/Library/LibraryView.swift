@@ -162,6 +162,7 @@ struct LibraryView: View {
         env.books.filter { $0.format == .txt && selectedBookIDs.contains($0.id) }
     }
 
+    @StateObject private var contentSearch = SearchCoordinator()
     @State private var searchText = ""
     @State private var searchFormatFilter: BookFormat?
     @State private var pendingDelete: Book?
@@ -224,16 +225,18 @@ struct LibraryView: View {
         )
     }
 
+    private var combinedHits: [SearchHit] { env.searchHits + contentSearch.hits }
+
     private var filteredSearchHits: [SearchHit] {
-        guard let searchFormatFilter else { return env.searchHits }
-        return env.searchHits.filter { $0.format == searchFormatFilter }
+        guard let searchFormatFilter else { return combinedHits }
+        return combinedHits.filter { $0.format == searchFormatFilter }
     }
 
     private var searchResultSummary: String {
         if let format = searchFormatFilter {
-            return "找到 \(filteredSearchHits.count) 条结果 · \(format.displayName) 格式（共 \(env.searchHits.count) 条）"
+            return "找到 \(filteredSearchHits.count) 条结果 · \(format.displayName) 格式（共 \(combinedHits.count) 条）"
         }
-        return "找到 \(env.searchHits.count) 条结果"
+        return "找到 \(combinedHits.count) 条结果"
     }
 
     var body: some View {
@@ -571,7 +574,9 @@ struct LibraryView: View {
                 selectedTag = nil
             }
         }
+        .onChange(of: env.searchRevision) { _, _ in contentSearch.reset() }
         .onDisappear {
+            contentSearch.stop()
             passphraseTask?.cancel()
         }
     }
@@ -932,9 +937,23 @@ struct LibraryView: View {
     private var searchResultsView: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 12) {
-                if env.searchHits.isEmpty {
-                    ContentUnavailableView.search(text: trimmedSearch)
-                        .padding(.top, 72)
+                if !contentSearch.running {
+                    Button {
+                        contentSearch.start(trimmedSearch, books: env.books, environment: env)
+                    } label: {
+                        Label(contentSearch.started ? "重新搜索全部正文" : "在全部书籍正文中搜索", systemImage: "text.magnifyingglass")
+                    }
+                    .accessibilityIdentifier("search-all-content")
+                    .disabled(env.isLibraryBusy)
+                }
+                SearchProgress(search: contentSearch)
+                if combinedHits.isEmpty {
+                    if !contentSearch.started {
+                        Text("没有匹配的书名或作者").foregroundStyle(.secondary)
+                    } else if !contentSearch.running && contentSearch.message == nil {
+                        ContentUnavailableView.search(text: trimmedSearch)
+                            .padding(.top, 72)
+                    }
                 } else {
                     searchFormatFilterBar
                     Text(searchResultSummary)
@@ -1024,7 +1043,7 @@ struct LibraryView: View {
             Label("该格式暂无结果", systemImage: "line.3.horizontal.decrease.circle")
         } description: {
             if let format = searchFormatFilter {
-                Text("当前只看 \(format.displayName)，其他格式共有 \(env.searchHits.count) 条匹配，可切换格式查看。")
+                Text("当前只看 \(format.displayName)，其他格式共有 \(combinedHits.count) 条匹配，可切换格式查看。")
             } else {
                 Text("当前筛选条件下没有匹配结果。")
             }
@@ -1068,6 +1087,7 @@ struct LibraryView: View {
     }
 
     private func handleSearchTextChange(_ newValue: String) {
+        contentSearch.reset()
         passphraseTask?.cancel()
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if !env.isPrivateMode, !trimmed.isEmpty {

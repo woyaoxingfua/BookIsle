@@ -1,3 +1,4 @@
+import ReadiumShared
 import SwiftUI
 import UIKit
 
@@ -49,6 +50,7 @@ final class ReaderCommandCenter: ObservableObject {
     @Published var bookmarks: [Bookmark] = []
     @Published var epubIsFixedLayout: Bool?
     @Published var epubReturnLocation: ReadingLocator?
+    weak var searchPublication: Publication?
     var returnFromEPUBJump: (() -> Void)?
     @Published var epubSectionPage: String?
     @Published var epubShowsArtwork = false

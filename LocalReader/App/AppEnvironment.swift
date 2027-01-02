@@ -21,6 +21,7 @@ final class AppEnvironment: ObservableObject {
     @Published var importStatus: String?
     @Published var alertMessage: String?
     @Published var annotationRevision = 0
+    @Published private(set) var searchRevision = 0
     @Published private(set) var searchIndexRevision = 0
     @Published var lastExportedBackup: URL?
     @Published private(set) var vaultMoveStep: Int?
@@ -66,7 +67,6 @@ final class AppEnvironment: ObservableObject {
     private var finishingSession: PrivateVaultSession?
     var vaultSessionID: UUID? { privateSession?.id }
     private var privateImporter: BookImporter?
-    private var searchTask: Task<Void, Never>?
     private var privatePersistTask: Task<Void, Never>?
     /// Per-book render rules for private books stay in memory only and are
     /// discarded when leaving the private vault, so they can never leak into
@@ -529,7 +529,7 @@ final class AppEnvironment: ObservableObject {
         try candidate.persist()
         committed = true
         privatePersistTask?.cancel()
-        searchTask?.cancel()
+        searchRevision &+= 1
         searchHits = []
         privateSession = candidate
         database = candidate.database
@@ -765,25 +765,12 @@ final class AppEnvironment: ObservableObject {
 
     // MARK: - Search
 
+    var searchLibrary: SearchLibrary {
+        SearchLibrary(database: database, paths: paths, session: privateSession)
+    }
+
     func updateSearch(query: String) {
-        searchTask?.cancel()
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            searchHits = []
-            return
-        }
-        let database = self.database
-        searchTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 280_000_000)
-            guard !Task.isCancelled else { return }
-            let hits = await Task.detached(priority: .userInitiated) { () -> [SearchHit] in
-                let titleHits = (try? database.searchBooks(query: trimmed)) ?? []
-                let contentHits = (try? database.searchContent(query: trimmed)) ?? []
-                return titleHits + contentHits
-            }.value
-            guard !Task.isCancelled else { return }
-            self?.searchHits = hits
-        }
+        searchHits = (try? database.searchBooks(query: query)) ?? []
     }
 
     // MARK: - Annotations
@@ -962,7 +949,7 @@ final class AppEnvironment: ObservableObject {
             lockPrivateVault()
             guard finishingSession == nil else { return false }
         }
-        searchTask?.cancel()
+        searchRevision &+= 1
         isRestoring = true
         defer { isRestoring = false }
         let paths = self.paths
@@ -1030,7 +1017,7 @@ final class AppEnvironment: ObservableObject {
         catch { alertMessage = "有更新文件暂时无法核对，已保留待确认的文件。" }
         finishingSession = nil
         privatePersistTask?.cancel()
-        searchTask?.cancel()
+        searchRevision &+= 1
         searchHits = []
         privateSession = session
         privateImporter = BookImporter(paths: paths, database: session.database, privateVault: store)
@@ -1055,7 +1042,7 @@ final class AppEnvironment: ObservableObject {
         lastExportedBackup = nil
         privateSession = nil
         privateImporter = nil
-        searchTask?.cancel()
+        searchRevision &+= 1
         searchHits = []
         privateBookRenderRules = [:]
         database = normalDatabase
@@ -1219,7 +1206,7 @@ final class AppEnvironment: ObservableObject {
                     normalPaths: paths, rules: rules
                 )
             }.value
-            searchTask?.cancel()
+            searchRevision &+= 1
             searchHits = []
             if txtRules.bookRenderRules.removeValue(forKey: bookId) != nil {
                 saveRuleConfiguration()
@@ -1369,7 +1356,7 @@ final class AppEnvironment: ObservableObject {
             }
         }.value
         guard database === owner, session === privateSession else { throw TXTRevisionError.expired }
-        searchTask?.cancel()
+        searchRevision &+= 1
         searchHits = []
         reloadBooks()
         annotationRevision += 1
@@ -1381,7 +1368,7 @@ final class AppEnvironment: ObservableObject {
     func editLibrary(_ change: (AppDatabase) throws -> Void) throws {
         guard !isLibraryBusy else { throw TXTRevisionError.busy }
         try change(database)
-        searchTask?.cancel()
+        searchRevision &+= 1
         searchHits = []
         reloadBooks()
         guard persistPrivateVaultIfNeeded(showError: false) else {
@@ -1456,7 +1443,7 @@ final class AppEnvironment: ObservableObject {
                                                  paths: paths, database: owner)
             }.value
         }
-        searchTask?.cancel()
+        searchRevision &+= 1
         searchHits = []
         reloadBooks()
         annotationRevision += 1
@@ -1975,7 +1962,7 @@ final class AppEnvironment: ObservableObject {
                 privateImporter = BookImporter(paths: paths, database: database, privateVault: candidate.store)
                 previous?.closeAndCleanup()
             }
-            searchTask?.cancel()
+            searchRevision &+= 1
             searchHits = []
             annotationRevision += 1
             if oldFileName != newFileName {
@@ -2016,7 +2003,7 @@ final class AppEnvironment: ObservableObject {
             if wasPrivate {
                 guard persistPrivateVaultIfNeeded(showError: true) else { return false }
             }
-            searchTask?.cancel()
+            searchRevision &+= 1
             searchHits = []
             searchIndexRevision += 1
             return true
@@ -2063,7 +2050,7 @@ final class AppEnvironment: ObservableObject {
             if wasPrivate {
                 guard persistPrivateVaultIfNeeded(showError: true) else { return nil }
             }
-            searchTask?.cancel()
+            searchRevision &+= 1
             searchHits = []
             searchIndexRevision += 1
             return count
@@ -2099,7 +2086,7 @@ final class AppEnvironment: ObservableObject {
             if wasPrivate {
                 guard persistPrivateVaultIfNeeded(showError: true) else { return false }
             }
-            searchTask?.cancel()
+            searchRevision &+= 1
             searchHits = []
             searchIndexRevision += 1
             return true
@@ -2146,7 +2133,7 @@ final class AppEnvironment: ObservableObject {
             if wasPrivate {
                 guard persistPrivateVaultIfNeeded(showError: true) else { return nil }
             }
-            searchTask?.cancel()
+            searchRevision &+= 1
             searchHits = []
             searchIndexRevision += 1
             return segments.count
@@ -2320,7 +2307,7 @@ final class AppEnvironment: ObservableObject {
         } catch {
             failures.append(error.localizedDescription)
         }
-        searchTask?.cancel()
+        searchRevision &+= 1
         searchHits = []
         if movedRules {
             saveRuleConfiguration()
@@ -2547,7 +2534,7 @@ final class AppEnvironment: ObservableObject {
             }.value
             guard owner === database else { return false }
             rulesRevision += 1
-            searchTask?.cancel()
+            searchRevision &+= 1
             searchHits = []
             searchIndexRevision += 1
             if isPrivateMode { schedulePrivateVaultPersist() }

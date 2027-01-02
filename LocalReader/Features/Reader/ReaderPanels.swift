@@ -469,10 +469,7 @@ private struct InBookSearchPanel: View {
     @ObservedObject var center: ReaderCommandCenter
 
     @State private var query = ""
-    @State private var results: [SearchHit] = []
-    @State private var isSearching = false
-    @State private var didSearch = false
-    @State private var searchTask: Task<Void, Never>?
+    @StateObject private var search = SearchCoordinator()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -488,8 +485,6 @@ private struct InBookSearchPanel: View {
                 if !query.isEmpty {
                     Button {
                         query = ""
-                        results = []
-                        didSearch = false
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.tertiary)
@@ -508,14 +503,9 @@ private struct InBookSearchPanel: View {
             .padding(.top, 10)
             .padding(.bottom, 6)
 
-            if isSearching {
-                Spacer()
-                ProgressView("正在搜索…")
-                Spacer()
-            } else if didSearch, results.isEmpty {
-                ContentUnavailableView.search(text: query)
-            } else if !results.isEmpty {
-                List(results) { hit in
+            SearchProgress(search: search).padding(.horizontal, 16)
+            if !search.hits.isEmpty {
+                List(search.hits) { hit in
                     Button {
                         if let locator = hit.locator {
                             center.jump(to: locator)
@@ -542,6 +532,12 @@ private struct InBookSearchPanel: View {
                     .accessibilityIdentifier("search-hit")
                 }
                 .listStyle(.plain)
+            } else if search.started {
+                if !search.running && search.message == nil {
+                    ContentUnavailableView.search(text: query)
+                } else {
+                    Spacer()
+                }
             } else {
                 Spacer()
                 VStack(spacing: 10) {
@@ -559,54 +555,13 @@ private struct InBookSearchPanel: View {
                 Spacer()
             }
         }
-        .onChange(of: query) { _, newValue in
-            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                searchTask?.cancel()
-                results = []
-                didSearch = false
-                isSearching = false
-            }
-        }
-        .onDisappear {
-            searchTask?.cancel()
-        }
+        .onChange(of: query) { _, _ in search.reset() }
+        .onChange(of: env.searchRevision) { _, _ in search.reset() }
+        .onDisappear { search.reset() }
     }
 
     private func runSearch() {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        searchTask?.cancel()
-        isSearching = true
-        didSearch = true
-        let database = env.database
-        let bookId = book.id
-        let conversion = env.preferences.chineseConversion
-        searchTask = Task {
-            let hits = await Task.detached(priority: .userInitiated) {
-                var queries = [trimmed]
-                let inverseMode: ChineseConversionMode? = switch conversion {
-                case .none: nil
-                case .simplifiedToTraditional: .traditionalToSimplified
-                case .traditionalToSimplified: .simplifiedToTraditional
-                }
-                if let inverseMode {
-                    let alt = ChineseVariantConverter.convert(trimmed, mode: inverseMode)
-                    if alt != trimmed && !alt.isEmpty { queries.append(alt) }
-                }
-                var merged: [SearchHit] = []
-                var seen = Set<String>()
-                for q in queries {
-                    let found = (try? database.searchContent(query: q, bookId: bookId, limit: 80)) ?? []
-                    for hit in found where seen.insert(hit.id).inserted {
-                        merged.append(hit)
-                    }
-                }
-                return merged
-            }.value
-            guard !Task.isCancelled else { return }
-            results = hits
-            isSearching = false
-        }
+        search.start(query, books: [book], environment: env, publication: center.searchPublication)
     }
 }
 
