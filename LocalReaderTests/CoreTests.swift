@@ -273,6 +273,24 @@ final class CoreTests: XCTestCase {
         XCTAssertTrue(rainJSON.contains("chapter1.xhtml"))
     }
 
+    func testSearchBoundaryAndStorageBaseline() async throws {
+        let (paths, database) = try makeLibrary()
+        let heading = "第一章 起点\n"
+        let prefix = heading + String(repeating: "甲", count: 799 - heading.utf16.count)
+        let text = prefix + "春江潮" + String(repeating: "星河", count: 10) + String(repeating: "乙", count: 65536)
+        let input = try makeTemporaryFile(name: "边界.txt", data: Data(text.utf8))
+        let start = Date()
+        let book = try await BookImporter(paths: paths, database: database).importFile(at: input)
+        let elapsed = Date().timeIntervalSince(start)
+        let count = try database.searchSegmentCount()
+        let boundary = try database.searchContent(query: "春江潮", bookId: book.id)
+        let repeated = try database.searchContent(query: "星河", bookId: book.id)
+        print("SearchBaseline import=\(elapsed) segments=\(count) boundary=\(boundary.count) repeated=\(repeated.count)")
+        XCTAssertGreaterThan(count, 0)
+        XCTAssertTrue(boundary.isEmpty)
+        XCTAssertEqual(repeated.count, 6)
+    }
+
     func testTXTSearchLocatorsAreAccurateAcrossChunks() async throws {
         let (paths, database) = try makeLibrary()
         let heading = "第一章 长章\n"
