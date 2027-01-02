@@ -108,6 +108,9 @@ final class Reader180Tests: XCTestCase {
         try Data("第一章\n正文内容。".utf8).write(to: txtURL)
         let imported = try await importer.importFile(at: txtURL, buildSearchIndex: false)
         XCTAssertFalse(try db.shouldIndex(imported.id))
+        let parsed = try TXTParser.parse(data: Data(contentsOf: txtURL), fileName: "sample.txt", buildSearchIndex: false)
+        XCTAssertTrue(parsed.segments.isEmpty)
+        XCTAssertFalse(parsed.chapters.isEmpty)
 
         XCTAssertEqual(try db.searchSegmentCount(), 0)
         XCTAssertEqual(try db.bookCount(), 1)

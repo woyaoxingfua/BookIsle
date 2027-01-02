@@ -89,7 +89,7 @@ final class BookImporter: @unchecked Sendable {
         switch format {
         case .txt:
             let data = try Data(contentsOf: stagingURL, options: .mappedIfSafe)
-            let result = try TXTParser.parse(data: data, fileName: sourceURL.lastPathComponent)
+            let result = try TXTParser.parse(data: data, fileName: sourceURL.lastPathComponent, buildSearchIndex: buildSearchIndex)
             txtIndex = TXTBlockIndex.build(data: data, normalized: result.text)
             parsed = ParsedImport(
                 title: result.title,
@@ -99,9 +99,9 @@ final class BookImporter: @unchecked Sendable {
                 segments: result.segments
             )
         case .pdf:
-            parsed = try parsePDF(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent)
+            parsed = try parsePDF(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent, buildSearchIndex: buildSearchIndex)
         case .epub:
-            parsed = try await parseEPUB(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent)
+            parsed = try await parseEPUB(url: stagingURL, fallbackTitle: sourceURL.deletingPathExtension().lastPathComponent, buildSearchIndex: buildSearchIndex)
         }
 
         let title = parsed.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -175,7 +175,7 @@ final class BookImporter: @unchecked Sendable {
         )
 
         do {
-            try database.insertImportedBook(book: book, chapters: parsed.chapters, segments: buildSearchIndex ? parsed.segments : [], txtIndex: txtIndex, indexEnabled: buildSearchIndex)
+            try database.insertImportedBook(book: book, chapters: parsed.chapters, segments: parsed.segments, txtIndex: txtIndex, indexEnabled: buildSearchIndex)
         } catch {
             if let privateVault {
                 privateVault.removeEncryptedFile(named: storedFileName)
@@ -201,7 +201,7 @@ final class BookImporter: @unchecked Sendable {
 
     // MARK: - PDF
 
-    private func parsePDF(url: URL, fallbackTitle: String) throws -> ParsedImport {
+    private func parsePDF(url: URL, fallbackTitle: String, buildSearchIndex: Bool) throws -> ParsedImport {
         guard let document = PDFDocument(url: url) else {
             throw LibraryError.invalidPDF
         }
@@ -230,6 +230,7 @@ final class BookImporter: @unchecked Sendable {
         let author = metaAuthor.isEmpty ? "未知作者" : metaAuthor
         let cover = document.page(at: 0)?.thumbnail(of: CGSize(width: 600, height: 900), for: .mediaBox)
 
+        guard buildSearchIndex else { return ParsedImport(title: title, author: author, cover: cover, chapters: [], segments: []) }
         var segments: [SearchSegment] = []
         let count = document.pageCount
         for index in 0..<count {
@@ -293,7 +294,7 @@ final class BookImporter: @unchecked Sendable {
         return publication
     }
 
-    private func parseEPUB(url: URL, fallbackTitle: String) async throws -> ParsedImport {
+    private func parseEPUB(url: URL, fallbackTitle: String, buildSearchIndex: Bool) async throws -> ParsedImport {
         let publication = try await Self.openEPUB(url: url)
         let rawTitle = publication.metadata.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = rawTitle.isEmpty ? fallbackTitle : rawTitle
@@ -307,7 +308,7 @@ final class BookImporter: @unchecked Sendable {
         }
 
         var segments: [SearchSegment] = []
-        if let content = publication.content() {
+        if buildSearchIndex, let content = publication.content() {
             let elements = await content.elements()
             for element in elements {
                 guard

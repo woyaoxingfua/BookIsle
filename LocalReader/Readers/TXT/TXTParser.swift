@@ -15,7 +15,7 @@ enum TXTParser {
         + "龍鳳臺灣繁體字測試這們個來時說會為對實現體閱讀書頁聲機會學習與經歷關係網絡語詞彙豐富龍馬精神鳳凰臺灣風雲閱讀經典繁體中文開始結束"
     )
 
-    static func parse(data: Data, fileName: String, config: TXTChapterRuleConfig = .default) throws -> ParsedTXT {
+    static func parse(data: Data, fileName: String, config: TXTChapterRuleConfig = .default, buildSearchIndex: Bool = true) throws -> ParsedTXT {
         guard !data.isEmpty else { throw LibraryError.emptyFile }
         let decoded = try decode(data: data)
         let text = normalize(decoded)
@@ -27,7 +27,7 @@ enum TXTParser {
         let title = fallbackTitle.isEmpty ? "未命名" : fallbackTitle
         let author = detectAuthor(in: text) ?? "未知作者"
         let chapters = TXTChapterDetector.detect(in: text, config: config).chapters
-        let segments = makeSearchSegments(text: text, chapters: chapters)
+        let segments = buildSearchIndex ? makeSearchSegments(text: text, chapters: chapters) : []
 
         return ParsedTXT(
             title: title,
