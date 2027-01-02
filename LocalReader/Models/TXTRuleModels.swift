@@ -1,5 +1,18 @@
 import Foundation
 
+/// Stored per rule so existing rules keep their original ICU behavior.
+enum TXTRegexDialect: String, Codable, CaseIterable, Hashable {
+    case icu
+    case python
+
+    var displayName: String {
+        switch self {
+        case .icu: return "ICU"
+        case .python: return "Python re"
+        }
+    }
+}
+
 enum TXTChapterMode: String, Codable, CaseIterable, Hashable {
     case builtIn
     case custom
@@ -88,6 +101,7 @@ struct TXTChapterRuleConfig: Codable, Equatable, Hashable {
     var mode: TXTChapterMode = .builtIn
     var presetID: String = TXTChapterPreset.standardID
     var customPattern: String = ""
+    var customDialect: TXTRegexDialect = .icu
     var fixedLength: Int = 3000
     var fixedLengthFallbackEnabled: Bool = false
 
@@ -109,16 +123,18 @@ struct TXTChapterRuleConfig: Codable, Equatable, Hashable {
         case mode
         case presetID
         case customPattern
+        case customDialect
         case fixedLength
         case fixedLengthFallbackEnabled
     }
 
     init() {}
 
-    init(mode: TXTChapterMode, presetID: String = TXTChapterPreset.standardID, customPattern: String = "", fixedLength: Int = 3000, fixedLengthFallbackEnabled: Bool = false) {
+    init(mode: TXTChapterMode, presetID: String = TXTChapterPreset.standardID, customPattern: String = "", fixedLength: Int = 3000, fixedLengthFallbackEnabled: Bool = false, customDialect: TXTRegexDialect = .icu) {
         self.mode = mode
         self.presetID = presetID
         self.customPattern = customPattern
+        self.customDialect = customDialect
         self.fixedLength = fixedLength
         self.fixedLengthFallbackEnabled = fixedLengthFallbackEnabled
     }
@@ -129,6 +145,7 @@ struct TXTChapterRuleConfig: Codable, Equatable, Hashable {
         mode = try container.decodeIfPresent(TXTChapterMode.self, forKey: .mode) ?? defaults.mode
         presetID = try container.decodeIfPresent(String.self, forKey: .presetID) ?? defaults.presetID
         customPattern = try container.decodeIfPresent(String.self, forKey: .customPattern) ?? defaults.customPattern
+        customDialect = try container.decodeIfPresent(TXTRegexDialect.self, forKey: .customDialect) ?? defaults.customDialect
         fixedLength = try container.decodeIfPresent(Int.self, forKey: .fixedLength) ?? defaults.fixedLength
         fixedLengthFallbackEnabled = try container.decodeIfPresent(Bool.self, forKey: .fixedLengthFallbackEnabled) ?? defaults.fixedLengthFallbackEnabled
         self = clamped()
@@ -141,19 +158,36 @@ struct TXTRenderRule: Codable, Identifiable, Hashable {
     var pattern: String
     var replacement: String
     var isEnabled: Bool
+    var dialect: TXTRegexDialect
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, pattern, replacement, isEnabled, dialect
+    }
 
     init(
         id: String = UUID().uuidString,
         name: String = "",
         pattern: String,
         replacement: String = "",
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        dialect: TXTRegexDialect = .icu
     ) {
         self.id = id
         self.name = name
         self.pattern = pattern
         self.replacement = replacement
         self.isEnabled = isEnabled
+        self.dialect = dialect
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        pattern = try container.decode(String.self, forKey: .pattern)
+        replacement = try container.decode(String.self, forKey: .replacement)
+        isEnabled = try container.decode(Bool.self, forKey: .isEnabled)
+        dialect = try container.decodeIfPresent(TXTRegexDialect.self, forKey: .dialect) ?? .icu
     }
 
     var displayName: String {

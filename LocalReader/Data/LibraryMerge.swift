@@ -7,6 +7,14 @@ enum MergeAction {
     case join([Book], String)
 }
 
+struct MergeAddition: Equatable {
+    let addedUTF16Count: Int
+    let affectedChapterTitles: [String]
+    let affectedChapterCount: Int
+    let excerpt: String
+    let isExcerptTruncated: Bool
+}
+
 struct MergePair: Identifiable {
     enum Kind: String { case update = "TXT 续更", duplicate = "正文相同", possible = "疑似副本" }
     let source: Book
@@ -14,6 +22,7 @@ struct MergePair: Identifiable {
     let kind: Kind
     var headerChanged = false
     var takeOriginalProgress = true
+    var addition: MergeAddition? = nil
     var id: String { source.id + "/" + target.id }
     var reversed: Self { Self(source: target, target: source, kind: kind) }
 }
@@ -126,6 +135,37 @@ struct MergeScan {
         }
         result.pairs.sort { $0.source.title.localizedStandardCompare($1.source.title) == .orderedAscending }
         return result
+    }
+
+    static func additionPreview(
+        for pair: MergePair,
+        load: (Book) throws -> Data,
+        chapters: (Book) throws -> [TXTChapter]
+    ) throws -> MergeAddition? {
+        guard pair.kind == .update else { return nil }
+        let old = try read(pair.source, load: load)
+        let new = try read(pair.target, load: load)
+        let alignment = pair.headerChanged ? SerialHeader.alignment(old, new) : nil
+        if pair.headerChanged {
+            guard alignment != nil else { throw TXTRevisionError.expired }
+        } else {
+            guard extends(old, new) else { throw TXTRevisionError.expired }
+        }
+        let start = old.utf16.count + (alignment?.shift ?? 0)
+        let newText = new as NSString
+        guard start >= 0, start < newText.length else { throw TXTRevisionError.expired }
+
+        let excerptRange = NSRange(location: start, length: min(800, newText.length - start))
+        let safeRange = newText.rangeOfComposedCharacterSequences(for: excerptRange)
+        let excerpt = newText.substring(with: safeRange)
+        let affected = try chapters(pair.target).filter { $0.endUTF16 > start && $0.startUTF16 < newText.length }
+        return MergeAddition(
+            addedUTF16Count: newText.length - start,
+            affectedChapterTitles: affected.prefix(12).map(\.title),
+            affectedChapterCount: affected.count,
+            excerpt: excerpt,
+            isExcerptTruncated: safeRange.upperBound < newText.length
+        )
     }
 
     static func extends(_ old: String, _ new: String) -> Bool {

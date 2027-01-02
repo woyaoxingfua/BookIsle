@@ -1073,11 +1073,31 @@ final class AppDatabase: @unchecked Sendable {
         }
     }
 
-    func replaceSearchSegments(bookId: String, segments: [SearchSegment]) throws {
+    func searchSegmentCount(bookId: String) throws -> Int {
+        try dbQueue.read { db in
+            try Int.fetchOne(
+                db, sql: "SELECT COUNT(*) FROM search_segments WHERE book_id = ?", arguments: [bookId]
+            ) ?? 0
+        }
+    }
+
+    func replaceSearchSegments(bookId: String, segments: [SearchSegment], expectedFile: Book? = nil) throws {
         try dbQueue.write { db in
+            if let expectedFile {
+                guard try Row.fetchOne(db, sql: """
+                    SELECT id FROM books
+                    WHERE id = ? AND file_hash = ? AND file_name = ? AND file_size = ? AND format = ?
+                    """, arguments: [
+                        expectedFile.id, expectedFile.fileHash, expectedFile.fileName,
+                        expectedFile.fileSize, expectedFile.format.rawValue
+                    ]) != nil else { throw TXTRevisionError.expired }
+            }
             try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [bookId])
+            guard !segments.isEmpty else {
+                try db.execute(sql: "UPDATE books SET index_enabled = 0 WHERE id = ?", arguments: [bookId])
+                return
+            }
             try db.execute(sql: "UPDATE books SET index_enabled = 1 WHERE id = ?", arguments: [bookId])
-            guard !segments.isEmpty else { return }
             let encoder = JSONEncoder()
             let stmt = try db.makeStatement(
                 sql: """
@@ -1089,6 +1109,16 @@ final class AppDatabase: @unchecked Sendable {
                 let locatorData = try encoder.encode(segment.locator)
                 try stmt.execute(arguments: [bookId, index, segment.title, segment.text, locatorData])
             }
+        }
+    }
+
+    func clearSearchIndex(bookId: String) throws {
+        try dbQueue.write { db in
+            guard try Int.fetchOne(db, sql: "SELECT 1 FROM books WHERE id = ?", arguments: [bookId]) != nil else {
+                throw TXTRevisionError.expired
+            }
+            try db.execute(sql: "UPDATE books SET index_enabled = 0 WHERE id = ?", arguments: [bookId])
+            try db.execute(sql: "DELETE FROM search_segments WHERE book_id = ?", arguments: [bookId])
         }
     }
 

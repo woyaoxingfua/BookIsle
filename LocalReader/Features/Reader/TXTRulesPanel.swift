@@ -17,6 +17,7 @@ struct TXTRulesPanel: View {
     @State private var quickFind = ""
     @State private var quickReplace = ""
     @State private var quickRegex = false
+    @State private var quickDialect: TXTRegexDialect = .icu
     @State private var quickNotice: String?
     @State private var permanentPreview: AppEnvironment.PermanentTXTReplacePreview?
     @State private var showPermanentConfirm = false
@@ -57,6 +58,14 @@ struct TXTRulesPanel: View {
                     .textInputAutocapitalization(.never)
                     .accessibilityIdentifier("txt-quick-replace")
                 Toggle("使用正则表达式", isOn: $quickRegex)
+                if quickRegex {
+                    Picker("正则语法", selection: $quickDialect) {
+                        ForEach(TXTRegexDialect.allCases, id: \.self) { dialect in
+                            Text(dialect.displayName).tag(dialect)
+                        }
+                    }
+                    .accessibilityIdentifier("txt-quick-regex-dialect")
+                }
                 Picker("生效范围", selection: $ruleScope) {
                     Text("全部 TXT").tag(RuleScopeSelection.global)
                     Text("仅当前书").tag(RuleScopeSelection.book)
@@ -113,6 +122,12 @@ struct TXTRulesPanel: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 case .custom:
+                    Picker("正则语法", selection: $chapterConfig.customDialect) {
+                        ForEach(TXTRegexDialect.allCases, id: \.self) { dialect in
+                            Text(dialect.displayName).tag(dialect)
+                        }
+                    }
+                    .accessibilityIdentifier("txt-chapter-regex-dialect")
                     TextField("自定义正则表达式", text: $chapterConfig.customPattern)
                         .font(.system(.footnote, design: .monospaced))
                         .autocorrectionDisabled()
@@ -171,7 +186,7 @@ struct TXTRulesPanel: View {
                 } label: {
                     Label("应用分章设置", systemImage: "checkmark.circle")
                 }
-                .disabled(env.isLibraryBusy || sourceText == nil || (chapterConfig.mode == .custom && TXTChapterDetector.validatePattern(chapterConfig.customPattern) != nil))
+                .disabled(env.isLibraryBusy || sourceText == nil || (chapterConfig.mode == .custom && TXTChapterDetector.validatePattern(chapterConfig.customPattern, dialect: chapterConfig.customDialect) != nil))
                 .accessibilityIdentifier("txt-chapter-apply")
 
                 if appliedNotice {
@@ -302,11 +317,15 @@ struct TXTRulesPanel: View {
         guard !isRewriting else { return }
         isRewriting = true
         let find = quickFind, replace = quickReplace, regex = quickRegex
+        let dialect = regex ? quickDialect : .icu
         Task {
             defer { isRewriting = false }
             do {
-                let result = try await env.previewRewriteInBackground(book: book, find: find, replace: replace, isRegex: regex)
-                guard find == quickFind, replace == quickReplace, regex == quickRegex else {
+                let result = try await env.previewRewriteInBackground(
+                    book: book, find: find, replace: replace, isRegex: regex, dialect: dialect
+                )
+                guard find == quickFind, replace == quickReplace,
+                      regex == quickRegex, dialect == (quickRegex ? quickDialect : .icu) else {
                     quickNotice = "内容已改变，请重新预览。"
                     return
                 }
@@ -328,9 +347,12 @@ struct TXTRulesPanel: View {
         let find = quickFind
         let replace = quickReplace
         let isRegex = quickRegex
+        let dialect = isRegex ? quickDialect : .icu
         Task {
             defer { isRewriting = false }
-            if let count = await env.commitPermanentTXTReplace(book: book, find: find, replace: replace, isRegex: isRegex) {
+            if let count = await env.commitPermanentTXTReplace(
+                book: book, find: find, replace: replace, isRegex: isRegex, dialect: dialect
+            ) {
                 quickNotice = "已永久替换 \(count) 处并更新本地文件。"
                 quickFind = ""
                 quickReplace = ""
@@ -341,7 +363,13 @@ struct TXTRulesPanel: View {
 
     private func applyQuickReplace() {
         let pattern = quickRegex ? quickFind : NSRegularExpression.escapedPattern(for: quickFind)
-        let rule = TXTRenderRule(pattern: pattern, replacement: quickReplace, isEnabled: true)
+        let replacement = quickRegex ? quickReplace : NSRegularExpression.escapedTemplate(for: quickReplace)
+        let dialect = quickRegex ? quickDialect : .icu
+        let rule = TXTRenderRule(pattern: pattern, replacement: replacement, isEnabled: true, dialect: dialect)
+        if let error = TXTRenderSanitizer.validateRule(rule) {
+            quickNotice = error
+            return
+        }
         env.upsertRenderRule(rule, scope: currentScope)
         quickNotice = "已添加替换规则并实时应用。"
         quickFind = ""
@@ -376,7 +404,7 @@ struct TXTRulesPanel: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text("\(rule.pattern) → \(rule.replacement)")
+                Text("\(rule.dialect.displayName) · \(rule.pattern) → \(rule.replacement)")
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
@@ -449,11 +477,11 @@ private struct TXTRenderRuleEditor: View {
     }
 
     private var patternError: String? {
-        rule.pattern.isEmpty ? nil : TXTRenderSanitizer.validatePattern(rule.pattern)
+        rule.pattern.isEmpty ? nil : TXTRenderSanitizer.validateRule(rule)
     }
 
     private var canSave: Bool {
-        !rule.pattern.isEmpty && TXTRenderSanitizer.validatePattern(rule.pattern) == nil
+        !rule.pattern.isEmpty && TXTRenderSanitizer.validateRule(rule) == nil
     }
 
     var body: some View {
@@ -464,6 +492,12 @@ private struct TXTRenderRuleEditor: View {
                         .accessibilityIdentifier("txt-rule-name")
                 }
                 Section("正则表达式") {
+                    Picker("正则语法", selection: $rule.dialect) {
+                        ForEach(TXTRegexDialect.allCases, id: \.self) { dialect in
+                            Text(dialect.displayName).tag(dialect)
+                        }
+                    }
+                    .accessibilityIdentifier("txt-rule-regex-dialect")
                     TextField("匹配模式", text: $rule.pattern)
                         .font(.system(.footnote, design: .monospaced))
                         .autocorrectionDisabled()
@@ -481,7 +515,11 @@ private struct TXTRenderRuleEditor: View {
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                         .accessibilityIdentifier("txt-rule-replacement")
-                    Text("支持 $1、$2 等捕获组引用；例如匹配 求收藏.* 后留空即可删除整行文字。")
+                    Text(
+                        rule.dialect == .python
+                            ? #"Python re 常用模式：支持 (?P<名称>…)、(?P=名称)、\1、\g<名称>、\n 等；不执行 Python 代码。"#
+                            : "ICU 模式支持 $1、$2 等捕获组引用；例如匹配 求收藏.* 后留空即可删除整行文字。"
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

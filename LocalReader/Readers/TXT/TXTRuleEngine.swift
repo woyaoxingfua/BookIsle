@@ -42,6 +42,7 @@ enum TXTChapterDetector {
         var minTitleLength = 1
         var patternError: String?
         var isStandardPreset = false
+        var dialect: TXTRegexDialect = .icu
 
         switch config.mode {
         case .builtIn:
@@ -55,10 +56,11 @@ enum TXTChapterDetector {
             patterns = []
             if raw.isEmpty {
                 patternError = "请输入自定义分章正则表达式"
-            } else if let error = validatePattern(raw) {
+            } else if let error = validatePattern(raw, dialect: config.customDialect) {
                 patternError = error
             } else {
                 patterns = [raw]
+                dialect = config.customDialect
             }
             if patterns.isEmpty {
                 let fallback = TXTChapterPreset.preset(id: TXTChapterPreset.standardID)
@@ -77,7 +79,8 @@ enum TXTChapterDetector {
             minTitleLength: minTitleLength,
             maxTitleLength: maxTitleLength,
             maxMatchesPerPattern: maxMatchesPerPattern,
-            maxSecondsPerPattern: maxSecondsPerPattern
+            maxSecondsPerPattern: maxSecondsPerPattern,
+            dialect: dialect
         )
 
         if headings.isEmpty {
@@ -143,14 +146,14 @@ enum TXTChapterDetector {
         return detect(in: text, config: config)
     }
 
-    static func validatePattern(_ pattern: String) -> String? {
+    static func validatePattern(_ pattern: String, dialect: TXTRegexDialect = .icu) -> String? {
         guard !pattern.isEmpty else { return "正则表达式不能为空" }
         guard pattern.utf16.count <= 512 else { return "正则表达式不能超过 512 个字符" }
         if pattern.range(of: #"\([^()]*[+*][^()]*\)[+*]"#, options: .regularExpression) != nil {
             return "请避免嵌套的重复匹配，以免预览耗时过长"
         }
         do {
-            _ = try NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines])
+            _ = try TXTRegexCompatibility.makeRegex(pattern: pattern, dialect: dialect, options: [.anchorsMatchLines])
             return nil
         } catch {
             return "正则表达式无效：\(error.localizedDescription)"
@@ -163,7 +166,8 @@ enum TXTChapterDetector {
         minTitleLength: Int,
         maxTitleLength: Int,
         maxMatchesPerPattern: Int = 50_000,
-        maxSecondsPerPattern: TimeInterval = 2.5
+        maxSecondsPerPattern: TimeInterval = 2.5,
+        dialect: TXTRegexDialect
     ) -> [(location: Int, title: String)] {
         let ns = text as NSString
         let fullLength = ns.length
@@ -171,7 +175,11 @@ enum TXTChapterDetector {
         var candidates: [(location: Int, length: Int, title: String)] = []
 
         for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]) else { continue }
+            guard let regex = try? TXTRegexCompatibility.makeRegex(
+                pattern: pattern,
+                dialect: dialect,
+                options: [.anchorsMatchLines]
+            ) else { continue }
             guard !Task.isCancelled else { return [] }
             let startTime = CFAbsoluteTimeGetCurrent()
             var step = 0
@@ -334,7 +342,7 @@ enum TXTRenderSanitizer {
         let originalUTF16 = text.utf16.count
         let identityMap = Array(0...originalUTF16)
         let activeRules = rules.filter { rule in
-            rule.isEnabled && !rule.pattern.isEmpty && validatePattern(rule.pattern) == nil
+            rule.isEnabled && !rule.pattern.isEmpty && validateRule(rule) == nil
         }
         guard !activeRules.isEmpty || conversion != .none else {
             return SanitizedTXT(
@@ -350,8 +358,13 @@ enum TXTRenderSanitizer {
         for rule in activeRules {
             guard !Task.isCancelled else { break }
             guard currentText.utf16.count <= maximumRenderedUTF16 else { break }
-            let template = rule.replacement
-            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: [.anchorsMatchLines]) else { continue }
+            guard let program = try? TXTRegexCompatibility.compile(
+                pattern: rule.pattern,
+                replacement: rule.replacement,
+                dialect: rule.dialect,
+                options: [.anchorsMatchLines]
+            ) else { continue }
+            let regex = program.regex
             let ns = currentText as NSString
             let fullLength = ns.length
             let fullRange = NSRange(location: 0, length: fullLength)
@@ -402,12 +415,7 @@ enum TXTRenderSanitizer {
                     result.append(ns.substring(with: unchangedRange))
                     newMap.append(contentsOf: currentMap[cursor..<matchRange.location])
                 }
-                let replacement = regex.replacementString(
-                    for: match,
-                    in: currentText,
-                    offset: 0,
-                    template: template
-                )
+                let replacement = program.replacementString(for: match, in: currentText)
                 let replacementLength = replacement.utf16.count
                 if result.length + replacementLength > maximumRenderedUTF16 {
                     tooLarge = true
@@ -462,7 +470,22 @@ enum TXTRenderSanitizer {
         )
     }
 
-    static func validatePattern(_ pattern: String) -> String? {
-        TXTChapterDetector.validatePattern(pattern)
+    static func validatePattern(_ pattern: String, dialect: TXTRegexDialect = .icu) -> String? {
+        TXTChapterDetector.validatePattern(pattern, dialect: dialect)
+    }
+
+    static func validateRule(_ rule: TXTRenderRule) -> String? {
+        if let error = validatePattern(rule.pattern, dialect: rule.dialect) { return error }
+        do {
+            _ = try TXTRegexCompatibility.compile(
+                pattern: rule.pattern,
+                replacement: rule.replacement,
+                dialect: rule.dialect,
+                options: [.anchorsMatchLines]
+            )
+            return nil
+        } catch {
+            return "规则无效：\(error.localizedDescription)"
+        }
     }
 }

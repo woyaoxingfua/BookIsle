@@ -65,6 +65,10 @@ struct MergeLibraryView: View {
                                         MergeBookLine(book: pair.source)
                                         Image(systemName: "arrow.down").font(.caption)
                                         MergeBookLine(book: pair.target)
+                                        if let addition = pair.addition {
+                                            Text("新版较旧版新增 \(addition.addedUTF16Count) 个 UTF-16 码元，点击查看内容")
+                                                .font(.caption).foregroundStyle(.secondary)
+                                        }
                                     }
                                 }.disabled(env.isLibraryBusy)
                             }
@@ -118,6 +122,33 @@ private struct MergeConfirmation: View {
             Form {
                 Section("保留在书架") { MergeBookLine(book: current.target) }
                 Section("收入已合并原件") { MergeBookLine(book: current.source) }
+                if pair.kind == .update, let addition = pair.addition {
+                    Section {
+                        LabeledContent("新增长度", value: "\(addition.addedUTF16Count) 个 UTF-16 码元")
+                        if !addition.affectedChapterTitles.isEmpty {
+                            LabeledContent("涉及章节", value: "\(addition.affectedChapterCount) 章")
+                            ForEach(Array(addition.affectedChapterTitles.enumerated()), id: \.offset) { _, title in
+                                Text(verbatim: title)
+                            }
+                            if addition.affectedChapterCount > addition.affectedChapterTitles.count {
+                                Text("其余章节将在合并后显示在目标书目录中。")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(verbatim: addition.excerpt)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("merge-addition-preview")
+                        if addition.isExcerptTruncated {
+                            Text("预览仅显示新增正文开头，实际合并包含全部新增内容。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    } header: {
+                        Text("新版新增内容")
+                    } footer: {
+                        Text("预览来自刚刚通过哈希与前缀校验的正文；确认合并时还会再次校验文件。")
+                    }
+                }
                 if pair.kind != .update { Button("交换保留版本") { reverse.toggle() } }
                 Section {
                     switch pair.kind {

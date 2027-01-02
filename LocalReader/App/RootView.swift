@@ -234,12 +234,11 @@ struct RootView: View {
                 incomingBackup = url
                 activeSheet = .settings
             } else if let copied = copyIfReadProgress(url) {
-                guard activeSheet == nil, !showImportPicker, !env.isLibraryBusy else {
+                guard activeSheet == nil, readerRoute == nil, !showImportPicker, !env.isLibraryBusy else {
                     try? FileManager.default.removeItem(at: copied)
                     env.alertMessage = "请在书架空闲时重新导入进度文件。"
                     return
                 }
-                readerRoute = nil
                 incomingProgressURL = copied
                 activeSheet = .pureLibroProgress
             } else {

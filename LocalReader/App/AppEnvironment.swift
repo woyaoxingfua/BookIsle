@@ -21,6 +21,7 @@ final class AppEnvironment: ObservableObject {
     @Published var importStatus: String?
     @Published var alertMessage: String?
     @Published var annotationRevision = 0
+    @Published private(set) var searchIndexRevision = 0
     @Published var lastExportedBackup: URL?
     @Published private(set) var vaultMoveStep: Int?
     @Published var isVaultWorking = false { didSet { finishPendingLockIfIdle() } }
@@ -1317,13 +1318,25 @@ final class AppEnvironment: ObservableObject {
         guard !isLibraryBusy else { throw TXTRevisionError.busy }
         isVaultWorking = true
         defer { isVaultWorking = false }
+        let owner = database
         let session = privateSession, paths = paths, books = books
         let worker = Task.detached(priority: .utility) {
-            try MergeScan.scan(books) { try TXTRevisionChoice.original($0, paths: paths, session: session) }
+            func load(_ book: Book) throws -> Data {
+                try TXTRevisionChoice.original(book, paths: paths, session: session)
+            }
+            var result = try MergeScan.scan(books, load: load)
+            for index in result.pairs.indices where result.pairs[index].kind == .update {
+                result.pairs[index].addition = try MergeScan.additionPreview(
+                    for: result.pairs[index],
+                    load: load,
+                    chapters: { try owner.chapters(bookId: $0.id) }
+                )
+            }
+            return result
         }
         let result = try await withTaskCancellationHandler(operation: { try await worker.value },
                                                            onCancel: { worker.cancel() })
-        guard session === privateSession else { throw TXTRevisionError.expired }
+        guard owner === database, session === privateSession else { throw TXTRevisionError.expired }
         return result
     }
 
@@ -1700,41 +1713,67 @@ final class AppEnvironment: ObservableObject {
         let resultingUTF16Length: Int
     }
 
-    nonisolated private static func makeRegex(find: String, isRegex: Bool) throws -> NSRegularExpression {
+    nonisolated private static func makeProgram(
+        find: String,
+        replace: String,
+        isRegex: Bool,
+        dialect: TXTRegexDialect
+    ) throws -> TXTRegexProgram {
         let pattern = isRegex ? find : NSRegularExpression.escapedPattern(for: find)
-        return try NSRegularExpression(pattern: pattern, options: [])
+        let template = isRegex ? replace : NSRegularExpression.escapedTemplate(for: replace)
+        return try TXTRegexCompatibility.compile(
+            pattern: pattern,
+            replacement: template,
+            dialect: isRegex ? dialect : .icu,
+            options: []
+        )
     }
 
     func previewPermanentTXTReplace(
         book: Book,
         find: String,
         replace: String,
-        isRegex: Bool
+        isRegex: Bool,
+        dialect: TXTRegexDialect = .icu
     ) throws -> PermanentTXTReplacePreview {
         guard book.format == .txt, !find.isEmpty else {
             throw LibraryError.importFailed("请输入要查找的内容。")
         }
-        return try Self.previewRewrite(url: readerFileURL(for: book), find: find, replace: replace, isRegex: isRegex)
+        return try Self.previewRewrite(
+            url: readerFileURL(for: book), find: find, replace: replace, isRegex: isRegex, dialect: dialect
+        )
     }
 
-    func previewRewriteInBackground(book: Book, find: String, replace: String, isRegex: Bool) async throws -> PermanentTXTReplacePreview {
+    func previewRewriteInBackground(
+        book: Book,
+        find: String,
+        replace: String,
+        isRegex: Bool,
+        dialect: TXTRegexDialect = .icu
+    ) async throws -> PermanentTXTReplacePreview {
         guard !isLibraryBusy, !find.isEmpty else { throw TXTRevisionError.busy }
         let owner = database
         let url = try readerFileURL(for: book)
         let result = try await Task.detached(priority: .userInitiated) {
-            try Self.previewRewrite(url: url, find: find, replace: replace, isRegex: isRegex)
+            try Self.previewRewrite(url: url, find: find, replace: replace, isRegex: isRegex, dialect: dialect)
         }.value
         guard owner === database else { throw TXTRevisionError.expired }
         return result
     }
 
-    nonisolated private static func previewRewrite(url: URL, find: String, replace: String, isRegex: Bool) throws -> PermanentTXTReplacePreview {
-        let regex = try Self.makeRegex(find: find, isRegex: isRegex)
+    nonisolated private static func previewRewrite(
+        url: URL,
+        find: String,
+        replace: String,
+        isRegex: Bool,
+        dialect: TXTRegexDialect
+    ) throws -> PermanentTXTReplacePreview {
+        let program = try Self.makeProgram(find: find, replace: replace, isRegex: isRegex, dialect: dialect)
         let text = try TXTParser.normalizedText(contentsOf: url)
         let ns = text as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        let matches = regex.matches(in: text, options: [], range: fullRange)
-        let replaced = regex.stringByReplacingMatches(in: text, options: [], range: fullRange, withTemplate: isRegex ? replace : NSRegularExpression.escapedTemplate(for: replace))
+        let matches = program.regex.matches(in: text, options: [], range: fullRange)
+        let replaced = program.replacingMatches(matches, in: text)
         var before: String?
         var after: String?
         if let first = matches.first {
@@ -1743,12 +1782,10 @@ final class AppEnvironment: ObservableObject {
             let ctxRange = NSRange(location: start, length: max(0, end - start))
             before = ns.substring(with: ctxRange)
             let matchText = ns.substring(with: first.range)
-            after = regex.stringByReplacingMatches(
-                in: before ?? matchText,
-                options: [],
-                range: NSRange(location: 0, length: ((before ?? matchText) as NSString).length),
-                withTemplate: isRegex ? replace : NSRegularExpression.escapedTemplate(for: replace)
-            )
+            let context = before ?? matchText
+            let contextRange = NSRange(location: 0, length: (context as NSString).length)
+            let contextMatches = program.regex.matches(in: context, options: [], range: contextRange)
+            after = program.replacingMatches(contextMatches, in: context)
         }
         return PermanentTXTReplacePreview(
             matchCount: matches.count,
@@ -1781,12 +1818,20 @@ final class AppEnvironment: ObservableObject {
         }
     }
 
-    nonisolated private static func prepareRewrite(_ sourceURL: URL, title: String, find: String, replace: String, isRegex: Bool, config: TXTChapterRuleConfig) throws -> Rewrite? {
-        let regex = try Self.makeRegex(find: find, isRegex: isRegex)
+    nonisolated private static func prepareRewrite(
+        _ sourceURL: URL,
+        title: String,
+        find: String,
+        replace: String,
+        isRegex: Bool,
+        dialect: TXTRegexDialect,
+        config: TXTChapterRuleConfig
+    ) throws -> Rewrite? {
+        let program = try Self.makeProgram(find: find, replace: replace, isRegex: isRegex, dialect: dialect)
         let original = try TXTParser.normalizedText(contentsOf: sourceURL)
         let ns = original as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
-        let template = isRegex ? replace : NSRegularExpression.escapedTemplate(for: replace)
+        let regex = program.regex
         let matches = regex.matches(in: original, options: [], range: fullRange)
         guard !matches.isEmpty else { return nil }
         var segmentsReplaced: [(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int)] = []
@@ -1798,7 +1843,7 @@ final class AppEnvironment: ObservableObject {
             if mr.location > cursor {
                 rebuilt.append(ns.substring(with: NSRange(location: cursor, length: mr.location - cursor)))
             }
-            let replacement = regex.replacementString(for: match, in: original, offset: 0, template: template)
+            let replacement = program.replacementString(for: match, in: original)
             let newStart = rebuilt.length
             rebuilt.append(TXTParser.normalize(replacement))
             let newEnd = rebuilt.length
@@ -1823,7 +1868,8 @@ final class AppEnvironment: ObservableObject {
         book: Book,
         find: String,
         replace: String,
-        isRegex: Bool
+        isRegex: Bool,
+        dialect: TXTRegexDialect = .icu
     ) async -> Int? {
         guard !isLibraryBusy else {
             alertMessage = "正在处理书库，请稍候。"
@@ -1839,8 +1885,10 @@ final class AppEnvironment: ObservableObject {
             flushTXTProgress()
             let sourceURL = try readerFileURL(for: book)
             let prepared = try await Task.detached(priority: .userInitiated) {
-                try Self.prepareRewrite(sourceURL, title: book.title, find: find, replace: replace, isRegex: isRegex,
-                                        config: owner.chapterRule(for: book.id) ?? .default)
+                try Self.prepareRewrite(
+                    sourceURL, title: book.title, find: find, replace: replace, isRegex: isRegex, dialect: dialect,
+                    config: owner.chapterRule(for: book.id) ?? .default
+                )
             }.value
             try Task.checkCancellation()
             guard owner === database else { throw TXTRevisionError.expired }
@@ -1968,6 +2016,9 @@ final class AppEnvironment: ObservableObject {
             if wasPrivate {
                 guard persistPrivateVaultIfNeeded(showError: true) else { return false }
             }
+            searchTask?.cancel()
+            searchHits = []
+            searchIndexRevision += 1
             return true
         } catch {
             if origin == vaultSessionID {
@@ -1993,10 +2044,15 @@ final class AppEnvironment: ObservableObject {
                 for book in snapshotBooks {
                     if try owner.shouldIndex(book.id) { continue }
                     guard origin == vaultSessionID, owner === database else { return nil }
-                    if let url = try? readerFileURL(for: book),
-                       let segments = try? await BookImporter.extractSearchSegments(for: book, at: url),
-                       !segments.isEmpty {
-                        try owner.replaceSearchSegments(bookId: book.id, segments: segments)
+                    if let url = try? readerFileURL(for: book) {
+                        let existingChapters: [TXTChapter]? = book.format == .txt
+                            ? (try? owner.chapters(bookId: book.id))
+                            : nil
+                        if let segments = try? await BookImporter.extractSearchSegments(
+                            for: book, at: url, txtChapters: existingChapters
+                        ), !segments.isEmpty {
+                            try owner.replaceSearchSegments(bookId: book.id, segments: segments)
+                        }
                     }
                 }
             }
@@ -2007,10 +2063,96 @@ final class AppEnvironment: ObservableObject {
             if wasPrivate {
                 guard persistPrivateVaultIfNeeded(showError: true) else { return nil }
             }
+            searchTask?.cancel()
+            searchHits = []
+            searchIndexRevision += 1
             return count
         } catch {
             if origin == vaultSessionID {
                 alertMessage = "重建搜索索引失败：\(error.localizedDescription)"
+            }
+            return nil
+        }
+    }
+
+    func searchIndexStatus(for bookId: String) -> (enabled: Bool, count: Int) {
+        let enabled = (try? database.shouldIndex(bookId)) ?? false
+        let count = (try? database.searchSegmentCount(bookId: bookId)) ?? 0
+        return (enabled, count)
+    }
+
+    func clearSearchIndex(for book: Book) async -> Bool {
+        guard !isLibraryBusy else {
+            alertMessage = "正在处理书库，请稍候。"
+            return false
+        }
+        let origin = vaultSessionID
+        let owner = database
+        let wasPrivate = isPrivateMode
+        isVaultWorking = true
+        defer { isVaultWorking = false }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try owner.clearSearchIndex(bookId: book.id)
+            }.value
+            guard origin == vaultSessionID, owner === database else { throw TXTRevisionError.expired }
+            if wasPrivate {
+                guard persistPrivateVaultIfNeeded(showError: true) else { return false }
+            }
+            searchTask?.cancel()
+            searchHits = []
+            searchIndexRevision += 1
+            return true
+        } catch {
+            if origin == vaultSessionID {
+                alertMessage = "清除本书索引失败：\(error.localizedDescription)"
+            }
+            return false
+        }
+    }
+
+    func rebuildSearchIndex(for book: Book) async -> Int? {
+        guard !isLibraryBusy else {
+            alertMessage = "正在处理书库，请稍候。"
+            return nil
+        }
+        let origin = vaultSessionID
+        let owner = database
+        let wasPrivate = isPrivateMode
+        isVaultWorking = true
+        defer { isVaultWorking = false }
+        do {
+            guard let current = try owner.book(id: book.id),
+                  current.fileHash == book.fileHash,
+                  current.fileName == book.fileName,
+                  current.fileSize == book.fileSize,
+                  current.format == book.format else { throw TXTRevisionError.expired }
+            let url = try readerFileURL(for: current)
+            let existingChapters: [TXTChapter]?
+            if current.format == .txt {
+                existingChapters = try owner.chapters(bookId: current.id)
+            } else {
+                existingChapters = nil
+            }
+            let segments = try await BookImporter.extractSearchSegments(
+                for: current, at: url, txtChapters: existingChapters
+            )
+            try Task.checkCancellation()
+            guard origin == vaultSessionID, owner === database else { throw TXTRevisionError.expired }
+            try await Task.detached(priority: .userInitiated) {
+                try owner.replaceSearchSegments(bookId: current.id, segments: segments, expectedFile: current)
+            }.value
+            guard origin == vaultSessionID, owner === database else { throw TXTRevisionError.expired }
+            if wasPrivate {
+                guard persistPrivateVaultIfNeeded(showError: true) else { return nil }
+            }
+            searchTask?.cancel()
+            searchHits = []
+            searchIndexRevision += 1
+            return segments.count
+        } catch {
+            if origin == vaultSessionID {
+                alertMessage = "建立本书索引失败：\(error.localizedDescription)"
             }
             return nil
         }
@@ -2405,6 +2547,9 @@ final class AppEnvironment: ObservableObject {
             }.value
             guard owner === database else { return false }
             rulesRevision += 1
+            searchTask?.cancel()
+            searchHits = []
+            searchIndexRevision += 1
             if isPrivateMode { schedulePrivateVaultPersist() }
             return true
         } catch {

@@ -95,6 +95,7 @@
 		C72148CDB51BD79E7513930F /* TXTParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62219CD7EE59D32BCA288DDC /* TXTParser.swift */; };
 		C75E1E38716F243E0F6FCAFD /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACE8055383F8A0DB9C008651 /* RootView.swift */; };
 		CA7A53B52A4D66F9C4FC89E9 /* TXTRuleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADEE4922A4DAFBB8C7233890 /* TXTRuleEngine.swift */; };
+		A6C1F0D9B7E54F2389012346 /* TXTRegexCompatibility.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6C1F0D9B7E54F2389012345 /* TXTRegexCompatibility.swift */; };
 		CD71364A17F591B297C49DA9 /* ShelfAppearanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 255593F8658315A8A5A3D038 /* ShelfAppearanceTests.swift */; };
 		D05E0518DD1C66B64311ACD9 /* TXTAppendDatabaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B47E956E54140C4A7FFC9AD4 /* TXTAppendDatabaseTests.swift */; };
 		DBAB06189BCB7BDEE00664E9 /* TXTRevisionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7200BD47CDF92BD13B73DBA6 /* TXTRevisionTests.swift */; };
@@ -217,6 +218,7 @@
 		A886D05FF109A121429DBAA1 /* CollectionViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionViews.swift; sourceTree = "<group>"; };
 		ACE8055383F8A0DB9C008651 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		ADEE4922A4DAFBB8C7233890 /* TXTRuleEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXTRuleEngine.swift; sourceTree = "<group>"; };
+		A6C1F0D9B7E54F2389012345 /* TXTRegexCompatibility.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TXTRegexCompatibility.swift; sourceTree = "<group>"; };
 		AEEEC2E3A3A60821D7F85B3C /* BookOrganization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookOrganization.swift; sourceTree = "<group>"; };
 		AF738563E43132DB95226151 /* PureLibroImportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PureLibroImportView.swift; sourceTree = "<group>"; };
 		B2EB02A0135F95E5D6A9D50B /* Reader200Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Reader200Tests.swift; sourceTree = "<group>"; };
@@ -543,6 +545,7 @@
 				62219CD7EE59D32BCA288DDC /* TXTParser.swift */,
 				2298D37A51C82D2D74904724 /* TXTReaderView.swift */,
 				ADEE4922A4DAFBB8C7233890 /* TXTRuleEngine.swift */,
+				A6C1F0D9B7E54F2389012345 /* TXTRegexCompatibility.swift */,
 			);
 			path = TXT;
 			sourceTree = "<group>";
@@ -788,6 +791,7 @@
 				EBD5ECB8CB1C85DE9FCF7A7C /* TXTRevisionActions.swift in Sources */,
 				7BD0C475502FC75EBB532B97 /* TXTRevisionChoice.swift in Sources */,
 				CA7A53B52A4D66F9C4FC89E9 /* TXTRuleEngine.swift in Sources */,
+				A6C1F0D9B7E54F2389012346 /* TXTRegexCompatibility.swift in Sources */,
 				407903A716B097C50CB9FCDD /* TXTRuleModels.swift in Sources */,
 				73324765413E8283CB070D3A /* TXTRulesPanel.swift in Sources */,
 				B30F965EA61F53C2145663B4 /* VaultAuth.swift in Sources */,

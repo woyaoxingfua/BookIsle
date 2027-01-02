@@ -333,6 +333,88 @@ final class M2Tests: XCTestCase {
         XCTAssertFalse(prefs.pdfNightInvertFilter)
     }
 
+    func testPlainTextQuickReplaceEscapesICUTemplate() {
+        let rule = TXTRenderRule(
+            pattern: NSRegularExpression.escapedPattern(for: "X"),
+            replacement: NSRegularExpression.escapedTemplate(for: "$0\\1"),
+            isEnabled: true,
+            dialect: .icu
+        )
+        let result = TXTRenderSanitizer.sanitize(text: "前X后", rules: [rule], conversion: .none)
+        XCTAssertEqual(result.renderedText, "前$0\\1后")
+    }
+
+    func testPythonRegexDialectSupportsNamedGroupsBackreferencesAndTemplates() {
+        let named = TXTRenderRule(
+            name: "Python 命名分组",
+            pattern: #"(?P<word>星河)\s+(?P=word)"#,
+            replacement: #"\g<word>"#,
+            dialect: .python
+        )
+        let namedResult = TXTRenderSanitizer.sanitize(
+            text: "前 星河 星河 后", rules: [named], conversion: .none
+        )
+        XCTAssertEqual(namedResult.renderedText, "前 星河 后")
+
+        let numeric = TXTRenderRule(
+            pattern: #"(星河)(\d)"#, replacement: #"\2-\1"#, dialect: .python
+        )
+        XCTAssertEqual(
+            TXTRenderSanitizer.sanitize(text: "星河7", rules: [numeric], conversion: .none).renderedText,
+            "7-星河"
+        )
+
+        let unambiguous = TXTRenderRule(
+            pattern: "(a)", replacement: #"\g<1>0\n"#, dialect: .python
+        )
+        XCTAssertEqual(
+            TXTRenderSanitizer.sanitize(text: "a", rules: [unambiguous], conversion: .none).renderedText,
+            "a0\n"
+        )
+        let pythonDollar = TXTRenderRule(pattern: "(a)", replacement: "$1", dialect: .python)
+        XCTAssertEqual(
+            TXTRenderSanitizer.sanitize(text: "a", rules: [pythonDollar], conversion: .none).renderedText,
+            "$1",
+            "Python 替换中的 $ 不是分组引用"
+        )
+
+        let missing = TXTRenderRule(pattern: "(a)", replacement: #"\g<missing>"#, dialect: .python)
+        XCTAssertNotNil(TXTRenderSanitizer.validateRule(missing))
+    }
+
+    func testPythonRegexAbsoluteEndAndLegacyDialectDecoding() throws {
+        let absoluteZ = TXTRenderRule(pattern: #"广告\Z"#, dialect: .python)
+        XCTAssertEqual(
+            TXTRenderSanitizer.sanitize(text: "广告\n", rules: [absoluteZ], conversion: .none).renderedText,
+            "广告\n",
+            "Python 的 \\Z 不能在末尾换行之前匹配"
+        )
+        let absoluteLowercaseZ = TXTRenderRule(pattern: #"广告\z"#, dialect: .python)
+        XCTAssertEqual(
+            TXTRenderSanitizer.sanitize(text: "广告", rules: [absoluteLowercaseZ], conversion: .none).renderedText,
+            ""
+        )
+
+        let legacyRuleData = Data(#"{"id":"legacy","name":"","pattern":"(a)","replacement":"$1","isEnabled":true}"#.utf8)
+        let legacyRule = try JSONDecoder().decode(TXTRenderRule.self, from: legacyRuleData)
+        XCTAssertEqual(legacyRule.dialect, .icu)
+        let legacyConfig = try JSONDecoder().decode(TXTChapterRuleConfig.self, from: Data(#"{"mode":"custom","customPattern":"^第.+章$"}"#.utf8))
+        XCTAssertEqual(legacyConfig.customDialect, .icu)
+
+        let encodedRule = try JSONEncoder().encode(namedRuleForRoundTrip())
+        XCTAssertEqual(try JSONDecoder().decode(TXTRenderRule.self, from: encodedRule).dialect, .python)
+        let pythonConfig = TXTChapterRuleConfig(mode: .custom, customPattern: #"^(?P<title>第\d+章.*)$"#, customDialect: .python)
+        let decodedConfig = try JSONDecoder().decode(TXTChapterRuleConfig.self, from: JSONEncoder().encode(pythonConfig))
+        XCTAssertEqual(decodedConfig.customDialect, .python)
+        let chapters = TXTChapterDetector.detect(in: "第1章 开始\n正文\n第2章 继续\n正文", config: pythonConfig)
+        XCTAssertNil(chapters.patternError)
+        XCTAssertEqual(chapters.chapters.map(\.title), ["第1章 开始", "第2章 继续"])
+    }
+
+    private func namedRuleForRoundTrip() -> TXTRenderRule {
+        TXTRenderRule(pattern: #"(?P<word>星河)"#, replacement: #"\g<word>"#, dialect: .python)
+    }
+
     func testTXTRenderRulesSanitizeWithoutMutatingOriginalAndPreserveLocators() {
         let original = """
         第一章 开始

@@ -372,9 +372,18 @@ final class BookImporter: @unchecked Sendable {
     }
 
     /// Extracts full-text search segments from an already-imported book file (used when rebuilding cleared indexes).
-    static func extractSearchSegments(for book: Book, at fileURL: URL) async throws -> [SearchSegment] {
+    static func extractSearchSegments(
+        for book: Book,
+        at fileURL: URL,
+        txtChapters: [TXTChapter]? = nil
+    ) async throws -> [SearchSegment] {
         switch book.format {
         case .txt:
+            if let chapters = txtChapters, !chapters.isEmpty {
+                // 使用当前自定义章节生成搜索分段，避免回退到默认分章。
+                let text = try TXTParser.normalizedText(contentsOf: fileURL)
+                return TXTParser.makeSearchSegments(text: text, chapters: chapters)
+            }
             let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
             let result = try TXTParser.parse(data: data, fileName: book.fileName)
             return result.segments
