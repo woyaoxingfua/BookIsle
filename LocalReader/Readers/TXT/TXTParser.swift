@@ -205,10 +205,6 @@ enum TXTParser {
             .trimmingCharacters(in: CharacterSet(charactersIn: "：:，,。.;；[]【】"))
         return author.isEmpty ? nil : String(author.prefix(30))
     }
-
-    private static func detectChapters(in text: String) -> [TXTChapter] {
-        TXTChapterDetector.detect(in: text, config: .default).chapters
-    }
 }
 
 // Byte offsets are valid only for the immutable imported UTF-8 file. No text
